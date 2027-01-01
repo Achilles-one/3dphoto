@@ -1,5 +1,9 @@
 # Release notes
 
+## 6.7 候选版（未发布）
+
+Wiggy 使用独立子域名作为规范网址，更新中文分享信息，限制实验对齐入口。主域名临时跳转待生产验收后配置，详见 [迁移方案](DEPLOYMENT.md)。
+
 ## Beta v0.1.0 — current
 
 The visible build identifier is injected during the Vite build. Hosted builds
@@ -20,15 +24,11 @@ append `-dirty` when the working tree has uncommitted changes.
 
 ### Known issues
 
-- MPO compatibility remains Beta until the real-device fixture matrix covers
-  Nintendo 3DS and at least one additional stereo camera family.
-- iOS/Safari download behavior and low-memory thresholds still require physical
-  device verification.
-- Shared-palette GIF quality has automated synthetic coverage but still needs
-  authorized real-photo review for skin tone, banding and edge flicker.
-- MP4 availability depends on runtime WebCodecs H.264 support; real-device 1440,
-  mobile download and low-memory verification remain pending.
-- Analytics consent remains tracked separately under P0-05.
+- Automatic layout detection can require manual layout selection.
+- Automatic subject alignment is limited to horizontal and vertical translation;
+  low-confidence cases remain in the manual adjustment flow.
+- MP4 availability depends on runtime WebCodecs H.264 support; unsupported
+  presets are disabled while GIF export remains available.
 
 ### Feedback destination
 

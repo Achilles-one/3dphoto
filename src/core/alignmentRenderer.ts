@@ -58,6 +58,7 @@ export class AlignmentRenderer {
   }
 
   private draw() {
+    if (!this.canvas.clientWidth || !this.canvas.clientHeight) return;
     if (!this.stereoSplit || !this.settings) {
       this.clear();
       return;

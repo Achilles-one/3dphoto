@@ -50,12 +50,13 @@ export function useMessageCenter() {
     if (existing) {
       existing.count += 1;
       schedule(existing);
-      return;
+      return existing.id;
     }
 
     const message = { id: ++nextId, type, text, count: 1 };
     messages.push(message);
     schedule(message);
+    return message.id;
   }
 
   onUnmounted(() => {

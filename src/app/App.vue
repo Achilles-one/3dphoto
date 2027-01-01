@@ -1,11 +1,18 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, toRaw, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, shallowRef, toRaw, watch } from "vue";
 
+import { renderEye, encodeStill, type PairOriginals, type EyeChoice, type StillFormat } from "@/core/stillExport";
+import { getGifExportRenderPlan, getMp4ExportRenderPlan } from "@/core/exportFraming";
+import { SMOOTH_COUNT, SMOOTH_STEPS } from "@/core/frameSequence";
+import SubjectAlignment from "@/components/SubjectAlignment.vue";
+import type { AlignmentMethod } from "@/core/pointAlignment";
 import ControlPanel from "@/components/ControlPanel.vue";
 import AlignmentPreviewPanel from "@/components/AlignmentPreviewPanel.vue";
 import GifExportDialog from "@/components/GifExportDialog.vue";
 import PrivacyModal from "@/components/PrivacyModal.vue";
 import PreviewCanvas from "@/components/PreviewCanvas.vue";
+import CompositionEditor from "@/components/CompositionEditor.vue";
+import type { Composition } from "@/core/wiggleRenderer";
 import UploadPanel from "@/components/UploadPanel.vue";
 import MessageCenter from "@/components/MessageCenter.vue";
 import SiteHeader from "@/components/SiteHeader.vue";
@@ -13,6 +20,7 @@ import {
   closeDecodedImage,
   createProcessedImageInfo,
   decodeImageFile,
+  makePairView,
 } from "@/core/imageLoader";
 import { decodeMpoStereoPair } from "@/core/mpoDecoder";
 import {
@@ -27,13 +35,15 @@ import {
   getStereoViewDimensions,
 } from "@/core/exportSource";
 import {
+  compositionBounds,
+  fitComposition,
   createFramedGifSource,
   createFramedMp4Source,
   getFramedGifOutputDimensions,
   getFramedMp4OutputDimensions,
 } from "@/core/exportFraming";
 import { canEncodeMp4, exportMp4 } from "@/core/mp4Encoding";
-import { SbsDimensionsMismatchError, exportSbs } from "@/core/sbsExport";
+import { SbsDimensionsMismatchError, exportSbs, getSbsOutputDimensions } from "@/core/sbsExport";
 import { getAlignmentLimit } from "@/core/alignment";
 import { startAutoAlignment, type AutoAlignmentTask } from "@/core/autoAlignment";
 import {
@@ -101,7 +111,7 @@ const {
   finishCreatingWiggle,
   setLayout,
   setSpeed,
-  toggleIntermediateFrames,
+  setMotion,
   setAlignment,
   setOverlayOpacity,
   resetAlignment,
@@ -112,6 +122,13 @@ const {
 } = useAppState();
 const { messages, dismiss: dismissMessage, showMessage } = useMessageCenter();
 
+const smoothPending = ref(false);
+const motionCount = computed(() => state.settings.smooth ? SMOOTH_COUNT :
+  state.settings.intermediateFrames !== false ? 4 : 2);
+function smoothFailed() {
+  setMotion('classic');
+  showMessage('warning', isEnglish.value ? 'Interpolation failed. Switched to Classic.' : '平滑计算失败，已切回经典模式。');
+}
 const isExportDialogOpen = ref(false);
 const isPrivacyOpen = ref(false);
 const exportProgress = ref<GifExportProgress>({
@@ -121,6 +138,7 @@ const exportProgress = ref<GifExportProgress>({
 const lastDiagnosticCode = ref("none");
 let uploadStartedAt = 0;
 let currentSourceFile: File | null = null;
+const pairOriginals = shallowRef<PairOriginals>();
 let uploadGeneration = 0;
 let wiggleCreationGeneration = 0;
 let layoutChangeGeneration = 0;
@@ -129,6 +147,12 @@ let activeAutoAlignmentTask: AutoAlignmentTask | null = null;
 const autoAlignmentStatus = ref<"idle" | "running" | "success" | "failed">("idle");
 const isLayoutChanging = ref(false);
 const memoryBudget = getRuntimeMemoryBudget();
+// Keep input validation and mobile limits unchanged. Only opt in to more
+// working space for exports on desktops reporting at least 8 GiB of RAM.
+const exportBudget = (navigator as Navigator & {deviceMemory?: number}).deviceMemory! >= 8 &&
+  window.matchMedia('(pointer: fine)').matches
+  ? {...memoryBudget, maxWorkingMemoryBytes: 512 * 1024 * 1024}
+  : memoryBudget;
 const appVersion = __APP_VERSION__;
 const buildId = __BUILD_ID__;
 
@@ -148,6 +172,31 @@ const isMpoInput = computed(() =>
   isMpoFileName(state.selectedFile?.name ?? "", state.selectedFile?.type ?? ""),
 );
 const isEnglish = computed(() => state.locale === "en");
+const adding = ref(false);
+watch(adding, () => window.scrollTo(0, 0), { flush: 'post' });
+const reading = ref(false);
+const viewpoint = ref(0);
+const manualView = computed(() => state.previewMode === 'wiggle' && state.settings.smooth);
+function seekView(event: Event) {
+  if (!manualView.value || smoothPending.value || state.phase !== 'preview') return;
+  if (state.settings.isPlaying) togglePlayback();
+  viewpoint.value = (event.target as HTMLInputElement).valueAsNumber;
+  preview.value?.seek(viewpoint.value);
+}
+function changeMotion(mode:'classic'|'blend'|'smooth') {
+  if (mode === 'smooth' && !state.settings.smooth && !state.settings.isPlaying &&
+      !matchMedia('(prefers-reduced-motion: reduce)').matches) togglePlayback();
+  setMotion(mode);
+}
+watch(() => [state.stereoSplit, state.previewMode, state.settings.smooth, state.settings.swapEyes], () => { viewpoint.value = 0; });
+async function replaceDrop(event: DragEvent) {
+  if (reading.value || isLayoutChanging.value || state.phase !== 'preview' || isExportDialogOpen.value || compositionPreview.value) return;
+  const files = Array.from(event.dataTransfer?.files ?? []);
+  if (!files.length) return;
+  adding.value = true;
+  await nextTick();
+  uploader.value?.acceptFiles(files);
+}
 const showStageInput = computed(
   () =>
     state.phase === "empty" ||
@@ -213,6 +262,10 @@ const gifSourceDimensions = computed(() => {
     return null;
   }
 
+  if (pairOriginals.value) {
+    const {width,height} = pairOriginals.value;
+    return {width,height};
+  }
   if (state.processedImage) {
     return getStereoViewDimensions(
       state.processedImage.originalWidth,
@@ -226,13 +279,37 @@ const gifSourceDimensions = computed(() => {
     height: state.stereoSplit.leftView.height,
   };
 });
+const savedCrop = ref<{
+  selection: Composition;
+  bounds: ReturnType<typeof compositionBounds>;
+  aspect: number;
+}>();
+const crop = computed(() => {
+  const saved = savedCrop.value;
+  if (!saved || !state.stereoSplit) return;
+  const {selection, bounds, aspect} = saved;
+  const current = compositionBounds(state.stereoSplit, state.settings);
+  const fitted = fitComposition({
+    x: bounds.x + selection.x * bounds.width,
+    y: bounds.y + selection.y * bounds.height,
+    width: selection.width * bounds.width,
+    height: selection.height * bounds.height,
+  }, current, aspect);
+  const zoom = Math.min(selection.zoom, 1 / fitted.width, 1 / fitted.height);
+  return {
+    ...selection, ...fitted, aspect, zoom,
+    frameX: Math.min(selection.frameX, 1 - fitted.width * zoom),
+    frameY: Math.min(selection.frameY, 1 - fitted.height * zoom),
+  };
+});
+const outputSettings = computed(() => ({ ...state.settings, exportCrop: crop.value }));
 const gifFramingSource = computed(() => {
   if (!state.stereoSplit || !gifSourceDimensions.value) {
     return null;
   }
 
-  if (!state.processedImage) {
-    return { stereoSplit: state.stereoSplit, settings: state.settings };
+  if (!state.processedImage && !pairOriginals.value) {
+    return { stereoSplit: state.stereoSplit, settings: outputSettings.value };
   }
 
   const rawStereoSplit = {
@@ -256,7 +333,7 @@ const gifFramingSource = computed(() => {
     settings: getExportSettings(
       state.stereoSplit,
       rawStereoSplit,
-      state.settings,
+      outputSettings.value,
     ),
   };
 });
@@ -278,7 +355,7 @@ function getGifMemoryPlans(framing: ExportFraming) {
     : 0;
   const decodePixels = state.processedImage
     ? state.processedImage.originalWidth * state.processedImage.originalHeight
-    : 0;
+    : pairOriginals.value?.decodePixels ?? 0;
 
   return createGifExportMemoryPlans(
     {
@@ -287,7 +364,7 @@ function getGifMemoryPlans(framing: ExportFraming) {
       residentPixels: splitPixels + previewPixels,
       decodePixels,
     },
-    memoryBudget,
+    exportBudget,
     {
       small: getFramedGifOutputDimensions(
         gifFramingSource.value.stereoSplit,
@@ -301,6 +378,9 @@ function getGifMemoryPlans(framing: ExportFraming) {
         "medium",
         framing,
       ),
+      original: getFramedGifOutputDimensions(
+        gifFramingSource.value.stereoSplit, gifFramingSource.value.settings, "original", framing,
+      ),
       large: getFramedGifOutputDimensions(
         gifFramingSource.value.stereoSplit,
         gifFramingSource.value.settings,
@@ -308,16 +388,32 @@ function getGifMemoryPlans(framing: ExportFraming) {
         framing,
       ),
     },
+    state.settings.smooth,
   );
 }
+function getPhotoPlan(framing: ExportFraming) {
+  const raw = gifFramingSource.value;
+  const preview = state.stereoSplit;
+  if (!raw || !preview) return null;
+  const plan = getGifExportRenderPlan(raw.stereoSplit, raw.settings, 'original', framing);
+  const {width,height} = plan.dimensions;
+  const processed = state.processedImage;
+  const resident = preview.leftView.width*preview.leftView.height + preview.rightView.width*preview.rightView.height
+    + (processed ? processed.previewCanvas.width*processed.previewCanvas.height : 0);
+  const decode = processed ? processed.originalWidth*processed.originalHeight : pairOriginals.value?.decodePixels ?? 0;
+  const peak = 4*(resident + width*height + Math.max(decode,width*height));
+  return {plan,width,height,allowed:peak <= exportBudget.maxWorkingMemoryBytes};
+}
+const photoPlan = computed(() => getPhotoPlan("crop-overlap"));
+const fullPhotoPlan = computed(() => getPhotoPlan("full-frame"));
 const cropOverlapGifMemoryPlans = computed(() =>
   getGifMemoryPlans("crop-overlap"),
 );
 const fullFrameGifMemoryPlans = computed(() => getGifMemoryPlans("full-frame"));
 type Mp4SupportMap = Record<ExportFraming, Record<Mp4ExportSize, boolean | null>>;
 const emptyMp4Support = (): Mp4SupportMap => ({
-  "crop-overlap": { "1080": null, "1440": null },
-  "full-frame": { "1080": null, "1440": null },
+  "crop-overlap": { "1080": null, "1440": null, "2160": null, "2880": null, original: null },
+  "full-frame": { "1080": null, "1440": null, "2160": null, "2880": null, original: null },
 });
 const mp4Support = ref<Mp4SupportMap>(emptyMp4Support());
 let mp4SupportGeneration = 0;
@@ -339,7 +435,7 @@ function getMp4MemoryPlans(framing: ExportFraming) {
     : 0;
   const decodePixels = state.processedImage
     ? state.processedImage.originalWidth * state.processedImage.originalHeight
-    : 0;
+    : pairOriginals.value?.decodePixels ?? 0;
 
   return createMp4ExportMemoryPlans(
     {
@@ -348,15 +444,24 @@ function getMp4MemoryPlans(framing: ExportFraming) {
       residentPixels: splitPixels + previewPixels,
       decodePixels,
     },
-    memoryBudget,
-    state.settings.intermediateFrames !== false ? 4 : 2,
-    state.settings.speed,
+    exportBudget,
+    motionCount.value,
+    state.settings.smooth ? (state.settings.smoothCycleMs ?? 800) / SMOOTH_COUNT : state.settings.speed,
     {
       "1080": getFramedMp4OutputDimensions(
         gifFramingSource.value.stereoSplit,
         gifFramingSource.value.settings,
         "1080",
         framing,
+      ),
+      "2880": getFramedMp4OutputDimensions(
+        gifFramingSource.value.stereoSplit, gifFramingSource.value.settings, "2880", framing,
+      ),
+      "2160": getFramedMp4OutputDimensions(
+        gifFramingSource.value.stereoSplit, gifFramingSource.value.settings, "2160", framing,
+      ),
+      original: getFramedMp4OutputDimensions(
+        gifFramingSource.value.stereoSplit, gifFramingSource.value.settings, "original", framing,
       ),
       "1440": getFramedMp4OutputDimensions(
         gifFramingSource.value.stereoSplit,
@@ -376,6 +481,9 @@ function getMp4Plans(framing: ExportFraming) {
       ...memoryPlans["1080"],
       codecSupported: mp4Support.value[framing]["1080"],
     },
+    "2880": { ...memoryPlans["2880"], codecSupported: mp4Support.value[framing]["2880"] },
+    "2160": { ...memoryPlans["2160"], codecSupported: mp4Support.value[framing]["2160"] },
+    original: { ...memoryPlans.original, codecSupported: mp4Support.value[framing].original },
     "1440": {
       ...memoryPlans["1440"],
       codecSupported: mp4Support.value[framing]["1440"],
@@ -390,28 +498,26 @@ async function refreshMp4Support() {
   const generation = ++mp4SupportGeneration;
   mp4Support.value = emptyMp4Support();
   const framings: ExportFraming[] = ["crop-overlap", "full-frame"];
-  const sizes: Mp4ExportSize[] = ["1080", "1440"];
-  const results = await Promise.all(framings.flatMap((framing) => {
-    const plans = getMp4MemoryPlans(framing);
-    return sizes.map(async (size) => {
-      const plan = plans?.[size];
-      const supported = Boolean(
-        plan && plan.allowed && await canEncodeMp4(
-          plan.dimensions.width,
-          plan.dimensions.height,
-          size,
-        ),
-      );
-      return { framing, size, supported };
-    });
-  }));
-
-  if (generation !== mp4SupportGeneration || !isExportDialogOpen.value) return;
-  const next = emptyMp4Support();
-  for (const result of results) {
-    next[result.framing][result.size] = result.supported;
+  const sizes: Mp4ExportSize[] = ["1080", "1440", "2160", "2880", "original"];
+  const rate = state.settings.smooth ? SMOOTH_COUNT * 1000 / (state.settings.smoothCycleMs ?? 800) : 25;
+  const plans = framings.map(framing => ({ framing, plans:getMp4MemoryPlans(framing) }));
+  const checks = new Map<string,boolean>();
+  // A real encoder and frame can be large. Probe one at a time, smallest first.
+  for (const size of sizes) {
+    for (const {framing,plans: options} of plans) {
+      if (generation !== mp4SupportGeneration || !isExportDialogOpen.value || activeExportSession) return;
+      const plan = options?.[size];
+      let supported = false;
+      if (plan?.allowed) {
+        const {width,height} = plan.dimensions;
+        const key = [width,height,plan.bitrate].join('/');
+        supported = checks.get(key) ?? await canEncodeMp4(width,height,size,rate);
+        checks.set(key,supported);
+      }
+      if (generation !== mp4SupportGeneration || !isExportDialogOpen.value) return;
+      mp4Support.value[framing][size] = supported;
+    }
   }
-  mp4Support.value = next;
 }
 
 function openExportDialog() {
@@ -420,7 +526,8 @@ function openExportDialog() {
 }
 const sbsMemoryPlan = computed(() =>
   state.stereoSplit
-    ? createSbsExportMemoryPlan(state.stereoSplit, memoryBudget)
+    ? createSbsExportMemoryPlan(state.stereoSplit, memoryBudget,
+        getSbsOutputDimensions(state.stereoSplit, outputSettings.value) ?? undefined)
     : null,
 );
 
@@ -448,8 +555,10 @@ function cancelAutoAlignment() {
 
 async function runAutoAlignment(stereoSplit: StereoSplitResult) {
   cancelAutoAlignment();
+  initialOffset.value = { x: 0, y: 0 };
+  method.value = "drag";
   const generation = autoAlignmentGeneration;
-  const task = startAutoAlignment(stereoSplit, getAlignmentLimit(stereoSplit));
+  const task = startAutoAlignment(stereoSplit, getAlignmentLimit(stereoSplit), state.detection?.format === "pair");
   activeAutoAlignmentTask = task;
   autoAlignmentStatus.value = "running";
   const result = await task.promise;
@@ -467,11 +576,29 @@ async function runAutoAlignment(stereoSplit: StereoSplitResult) {
 
   activeAutoAlignmentTask = null;
   if (result.ok) {
-    setAlignment(result.alignmentX, result.alignmentY);
+    let scale = 1;
+    if (result.correction) {
+      const { a,b } = result.correction;
+      const { width:w, height:h } = stereoSplit.leftView;
+      // Zoom both eyes equally so the corrected corners never expose blank pixels.
+      scale = Math.max(1,(Math.abs(a)+Math.abs(b)*Math.max(w/h,h/w))/(a*a+b*b));
+      if (pairOriginals.value) pairOriginals.value.correction = {a,b,scale};
+      for (const view of [stereoSplit.leftView,stereoSplit.rightView]) {
+        const canvas = document.createElement("canvas");
+        canvas.width=w; canvas.height=h;
+        const ctx=canvas.getContext("2d")!;
+        ctx.translate(w/2,h/2);
+        ctx.scale(scale,scale);
+        if (view===stereoSplit.rightView) ctx.transform(a,b,-b,a,0,0);
+        ctx.drawImage(view.canvas,-w/2,-h/2);
+        view.canvas.width=1;
+        view.canvas=canvas;
+      }
+    }
+    setAlignment(Math.round(result.alignmentX*scale),Math.round(result.alignmentY*scale));
+    initialOffset.value = { x: state.settings.alignmentX, y: state.settings.alignmentY };
     autoAlignmentStatus.value = "success";
-    showMessage("success", isEnglish.value
-      ? "Automatically aligned. You can continue fine-tuning."
-      : "已自动对齐，可继续微调");
+    await handleCreateWiggle();
   } else {
     autoAlignmentStatus.value = "failed";
     showMessage("warning", isEnglish.value
@@ -488,6 +615,8 @@ function handleAlignmentChanged(alignmentX: number, alignmentY: number) {
 function handleAlignmentReset() {
   cancelAutoAlignment();
   resetAlignment();
+  setAlignment(initialOffset.value.x, initialOffset.value.y);
+  if (alignmentLab) selectAlignment("drag");
 }
 
 function handleOverlayOpacityChanged(opacity: number) {
@@ -496,6 +625,11 @@ function handleOverlayOpacityChanged(opacity: number) {
 }
 
 function deleteImg() {
+  invalidateActiveExportSession();
+  activeExportSession = null;
+  isExportDialogOpen.value = false;
+  reading.value = false;
+  adding.value = false;
   cancelAutoAlignment();
   uploadGeneration += 1;
   wiggleCreationGeneration += 1;
@@ -504,6 +638,7 @@ function deleteImg() {
   mp4SupportGeneration += 1;
   releaseCurrentResources();
   currentSourceFile = null;
+  pairOriginals.value = undefined;
   resetUpload();
 }
 
@@ -584,7 +719,8 @@ async function toggleLayout() {
 }
 
 async function handleCreateWiggle() {
-  cancelAutoAlignment();
+  if (isLayoutChanging.value) return;
+  if (autoAlignmentStatus.value !== "success") cancelAutoAlignment();
   if (!startCreatingWiggle()) {
     return;
   }
@@ -597,6 +733,7 @@ async function handleCreateWiggle() {
   }
 }
 
+let exportFailureMessage: number | undefined;
 function showErrorMessage(code: AppErrorCode) {
   const error = state.error;
   if (!error) {
@@ -604,10 +741,11 @@ function showErrorMessage(code: AppErrorCode) {
   }
 
   lastDiagnosticCode.value = `${error.diagnosticCode} (${error.code})`;
-  showMessage(
+  const messageId = showMessage(
     code === "mpo-extra-images" ? "warning" : "error",
     `${error.message} ${error.action} [${error.diagnosticCode}]`,
   );
+  if (code === "export-failed") exportFailureMessage = messageId;
   clearError();
 }
 
@@ -634,15 +772,19 @@ function getMpoErrorCode(error: unknown): AppErrorCode {
   return "mpo-decode-failed";
 }
 
-async function handleFileAccepted(file: File) {
-  if (activeExportSession) {
+function invalidPair() {
+  showMessage("warning",isEnglish.value ? "Select two JPG or PNG photos, or one stereo file." : "请选择两张 JPG / PNG 照片，或一张立体文件。");
+}
+
+async function handleFileAccepted(file: File, second?: File, sample?: { x: number; y: number }) {
+  if (reading.value || isLayoutChanging.value || activeExportSession) {
     return;
   }
 
   lastDiagnosticCode.value = "none";
 
   const fileMemoryPlan = createFileReadMemoryPlan(
-    file.size,
+    file.size + (second?.size ?? 0),
     memoryBudget,
     isMpoFile(file) ? "mpo" : "raster",
   );
@@ -663,16 +805,80 @@ async function handleFileAccepted(file: File) {
   }
 
   invalidateActiveExportSession();
-  cancelAutoAlignment();
+
   const generation = ++uploadGeneration;
   wiggleCreationGeneration += 1;
   layoutChangeGeneration += 1;
   uploadStartedAt = performance.now();
-  releaseCurrentResources();
-  currentSourceFile = null;
-  setUploadedFile(file);
+  reading.value = true;
+  function fail(code: AppErrorCode) {
+    if (state.stereoSplit) setRecoverableError(code);
+    else setError(code);
+  }
+  // Keep the current editor and its files intact until the replacement is ready.
+  function commitFile() {
+    for (const message of [...messages]) {
+      if (message.type === 'error' || message.type === 'warning') dismissMessage(message.id);
+    }
+    cancelAutoAlignment();
+    releaseCurrentResources();
+    currentSourceFile = null;
+    pairOriginals.value = undefined;
+    setUploadedFile(file);
+    adding.value = false;
+    zoom.value = 1;
+  }
 
   try {
+    if (second) {
+      const views: StereoSplitResult["leftView"][] = [];
+      let committed = false;
+      const raw: PairOriginals = {files:[file,second],width:0,height:0,decodePixels:0};
+      try {
+        for (const input of [file, second]) {
+          const image = await decodeImageFile(input);
+          try {
+            if (generation !== uploadGeneration) return;
+            const limit = memoryBudget.kind === "conservative" ? 1080 : 1440;
+            const ratio = Math.min(1, limit / Math.max(image.width, image.height));
+            const width = views[0]?.width ?? Math.round(image.width * ratio);
+            const height = views[0]?.height ?? Math.round(image.height * ratio);
+            const resident = width * height * 4 * (views.length + 1);
+            if (!createRasterDecodeMemoryPlan(input.size, image.width, image.height, memoryBudget).allowed ||
+                image.width * image.height * 4 + resident + input.size > memoryBudget.maxWorkingMemoryBytes) {
+              fail("decoded-image-too-large");
+              return;
+            }
+            if (isTooSmallForStereoView(image.width,image.height) || isTooSmallForStereoView(width,height)) {
+              fail("image-too-small");
+              return;
+            }
+            raw.decodePixels = Math.max(raw.decodePixels, image.width * image.height);
+            if (!views.length) {
+              raw.width = image.width;
+              raw.height = image.height;
+            } else {
+              // The shared canvas uses the first eye's aspect without enlarging either input.
+              const common = Math.min(1, image.width/raw.width, image.height/raw.height);
+              raw.width = Math.floor(raw.width*common);
+              raw.height = Math.floor(raw.height*common);
+            }
+            views.push(makePairView(image,width,height));
+          } finally {
+            closeDecodedImage(image);
+          }
+        }
+        const pair: StereoSplitResult = { layout:"side-by-side",leftView:views[0]!,rightView:views[1]! };
+        commitFile();
+        pairOriginals.value = raw;
+        showMpoPreview(pair,createInputDetection("pair",pair));
+        committed = true;
+        void runAutoAlignment(pair);
+        return;
+      } finally {
+        if (!committed) for (const view of views) view.canvas.width=1;
+      }
+    }
     if (isMpoFile(file)) {
       const mpoPair = await decodeMpoStereoPair(file);
       const stereoSplit = {
@@ -703,7 +909,7 @@ async function handleFileAccepted(file: File) {
           estimatedPeakBytes: decodeMemoryPlan.estimatedPeakBytes,
           memoryProfile: memoryBudget.kind,
         });
-        setError("decoded-image-too-large");
+        fail("decoded-image-too-large");
         return;
       }
 
@@ -719,10 +925,11 @@ async function handleFileAccepted(file: File) {
       ) {
         releaseStereoSplit(stereoSplit);
         trackEvent("upload_failure", { format: "mpo", reason: "too_small" });
-        setError("image-too-small");
+        fail("image-too-small");
         return;
       }
 
+      commitFile();
       showMpoPreview(
         stereoSplit,
         createInputDetection("mpo", stereoSplit, {
@@ -731,12 +938,7 @@ async function handleFileAccepted(file: File) {
         }),
       );
       currentSourceFile = file;
-      showMessage(
-        "success",
-        isEnglish.value
-          ? "Photo parsed. You can start aligning."
-          : "照片已解析，可以开始对齐",
-      );
+
 
       if (mpoPair.ignoredImageCount > 0) {
         setRecoverableError("mpo-extra-images");
@@ -781,7 +983,7 @@ async function handleFileAccepted(file: File) {
           estimatedPeakBytes: decodeMemoryPlan.estimatedPeakBytes,
           memoryProfile: memoryBudget.kind,
         });
-        setError("decoded-image-too-large");
+        fail("decoded-image-too-large");
         return;
       }
 
@@ -790,21 +992,22 @@ async function handleFileAccepted(file: File) {
           format: getSupportedImageFileType(file) ?? "unknown",
           reason: "too_small",
         });
-        setError("image-too-small");
+        fail("image-too-small");
         return;
       }
 
       processedImage = createProcessedImageInfo(decodedImage);
       stereoSplit = splitStereoImage(
         processedImage.previewCanvas,
-        state.settings.layout,
+        "auto",
       );
       const inputType = getSupportedImageFileType(file);
       if (!inputType) {
-        setError("unsupported-file");
+        fail("unsupported-file");
         return;
       }
 
+      commitFile();
       showPreview(
         processedImage,
         stereoSplit,
@@ -812,12 +1015,7 @@ async function handleFileAccepted(file: File) {
       );
       currentSourceFile = file;
       committed = true;
-      showMessage(
-        "success",
-        isEnglish.value
-          ? "Photo parsed. You can start aligning."
-          : "照片已解析，可以开始对齐",
-      );
+
       trackEvent("upload_success", {
         format: inputType,
         durationMs: Math.round(performance.now() - uploadStartedAt),
@@ -826,7 +1024,14 @@ async function handleFileAccepted(file: File) {
         rightWidth: stereoSplit.rightView.width,
         rightHeight: stereoSplit.rightView.height,
       });
-      void runAutoAlignment(stereoSplit);
+      if (sample) {
+        initialOffset.value = sample;
+        setAlignment(sample.x, sample.y);
+        setMotion('classic');
+        await handleCreateWiggle();
+      } else {
+        void runAutoAlignment(stereoSplit);
+      }
     } finally {
       closeDecodedImage(decodedImage);
       if (!committed) {
@@ -843,7 +1048,7 @@ async function handleFileAccepted(file: File) {
       const errorCode = getMpoErrorCode(error);
       trackEvent("upload_failure", { format: "mpo", reason: errorCode });
       trackEvent("mpo_decode_failure", { reason: errorCode });
-      setError(errorCode);
+      fail(errorCode);
       return;
     }
 
@@ -851,7 +1056,9 @@ async function handleFileAccepted(file: File) {
       format: getSupportedImageFileType(file) ?? "unknown",
       reason: "file_read_failed",
     });
-    setError("file-read-failed");
+    fail("file-read-failed");
+  } finally {
+    if (generation === uploadGeneration) reading.value = false;
   }
 }
 
@@ -859,6 +1066,8 @@ async function handleExportConfirmed(
   format: ExportFormat,
   exportSize: ExportSelectionSize,
   framing: ExportFraming,
+  eye: EyeChoice = "left",
+  still: StillFormat = "jpg",
 ) {
   if (
     !state.stereoSplit ||
@@ -868,8 +1077,14 @@ async function handleExportConfirmed(
     return;
   }
 
-  const isGifSize = exportSize === "small" || exportSize === "medium" || exportSize === "large";
-  const isMp4Size = exportSize === "1080" || exportSize === "1440";
+  const photo = photoPlan.value;
+  if (format === "photo" && !photo?.allowed) {
+    setRecoverableError("image-too-large");
+    isExportDialogOpen.value = false;
+    return;
+  }
+  const isGifSize = exportSize === "small" || exportSize === "medium" || exportSize === "large" || exportSize === "original";
+  const isMp4Size = exportSize === "1080" || exportSize === "1440" || exportSize === "2160" || exportSize === "2880" || exportSize === "original";
 
   if (format === "gif" && (!isGifSize || !getGifMemoryPlans(framing)?.[exportSize].allowed)) {
     setRecoverableError("image-too-large");
@@ -877,7 +1092,8 @@ async function handleExportConfirmed(
     return;
   }
 
-  if (format === "mp4") {
+  const usesVideo = format === "mp4" || format === "live";
+  if (usesVideo) {
     const plan = isMp4Size ? getMp4Plans(framing)?.[exportSize] : null;
     if (!plan?.allowed) {
       setRecoverableError("image-too-large");
@@ -904,11 +1120,12 @@ async function handleExportConfirmed(
   lastExportAttempt.value = {
     format,
     size: exportSize,
-    framing: format === "gif" || format === "mp4" ? framing : "not-applicable",
+    framing: format !== "sbs" ? framing : "not-applicable",
   };
   const previewSource = state.stereoSplit;
-  storeExportPreference({ format, size: exportSize });
-  const previewSettings = { ...state.settings };
+  if (format !== "photo") storeExportPreference({ format, size: exportSize });
+  const originals = pairOriginals.value;
+  const previewSettings = { ...outputSettings.value };
   const sourceFile = currentSourceFile;
   const selectedFileName = state.selectedFile?.name;
   const shouldUseOriginalImage = Boolean(state.processedImage);
@@ -917,6 +1134,10 @@ async function handleExportConfirmed(
     canceled: false,
     cancelTask: null,
   };
+  if (exportFailureMessage !== undefined) {
+    dismissMessage(exportFailureMessage);
+    exportFailureMessage = undefined;
+  }
   activeExportSession = session;
   startExporting();
   const exportStartedAt = performance.now();
@@ -936,11 +1157,64 @@ async function handleExportConfirmed(
       alignmentY: 0,
     };
 
-    if (format === "gif" || format === "mp4") {
+    const checkCanceled = () => {
+      if (session.canceled || session !== activeExportSession) throw new ExportCanceledError();
+    };
+    let liveCover: Blob | undefined;
+    if (format === "live") {
+      const cover = getPhotoPlan(framing);
+      const video = getMp4Plans(framing)?.[exportSize as Mp4ExportSize];
+      if (cover?.allowed && video &&
+          (cover.width !== video.dimensions.width || cover.height !== video.dimensions.height)) {
+        const view = await renderEye(previewSource, shouldUseOriginalImage ? sourceFile : null,
+          originals, cover.plan, previewSettings.swapEyes, true);
+        if (session.canceled) view.canvas.width = 1;
+        checkCanceled();
+        liveCover = await encodeStill(view.canvas, "jpg");
+        checkCanceled();
+      }
+    }
+    if (format === "photo" && photo) {
+      const sides = eye === "both" ? ["left","right"] : [eye];
+      const base = selectedFileName?.replace(/\.[^.]+$/, "") || "Wiggy";
+      for (const [i,side] of sides.entries()) {
+        checkCanceled();
+        const view = await renderEye(previewSource, shouldUseOriginalImage ? sourceFile : null,
+          originals, photo.plan, previewSettings.swapEyes, side === "left");
+        if (session.canceled) view.canvas.width = 1;
+        checkCanceled();
+        onProgress({stage:"encoding",progress:(i+.5)/sides.length});
+        const blob = await encodeStill(view.canvas,still);
+        checkCanceled();
+        downloadBlob(blob,base+"-"+side+"."+still);
+      }
+      showMessage("success", isEnglish.value ? "Download started" : "已开始下载");
+      isExportDialogOpen.value = false;
+      finishExporting();
+      return;
+    }
+    if (format !== "sbs") {
       const animatedSize = format === "gif"
         ? exportSize as ExportSize
         : exportSize as Mp4ExportSize;
-      if (shouldUseOriginalImage) {
+      if (originals) {
+        const raw = gifFramingSource.value!;
+        const plan = format === "gif"
+          ? getGifExportRenderPlan(raw.stereoSplit,raw.settings,animatedSize as ExportSize,framing)
+          : getMp4ExportRenderPlan(raw.stereoSplit,raw.settings,animatedSize as Mp4ExportSize,framing);
+        const first = await renderEye(previewSource,null,originals,plan,previewSettings.swapEyes,true);
+        try {
+          checkCanceled();
+          const second = await renderEye(previewSource,null,originals,plan,previewSettings.swapEyes,false);
+          temporaryExportSource = { layout:previewSource.layout,
+            leftView:previewSettings.swapEyes ? second : first,
+            rightView:previewSettings.swapEyes ? first : second };
+          checkCanceled();
+        } catch (error) {
+          first.canvas.width = 1;
+          throw error;
+        }
+      } else if (shouldUseOriginalImage) {
         if (!sourceFile) {
           throw new Error("The original image source is unavailable.");
         }
@@ -999,20 +1273,28 @@ async function handleExportConfirmed(
             onProgress,
             memoryBudget.maxWorkingMemoryBytes,
           )
-      : format === "mp4"
+      : usesVideo
         ? exportMp4(
             exportSource,
             exportSettings,
             exportSize as Mp4ExportSize,
             onProgress,
+            format === "live",
+            exportBudget.maxFileBytes,
+            liveCover,
           )
         : exportGif(
             exportSource,
             exportSettings,
             exportSize as ExportSize,
             onProgress,
-            memoryBudget.maxWorkingMemoryBytes,
+            exportBudget.maxWorkingMemoryBytes,
           );
+    // All animation tasks have synchronously drawn their inputs before returning.
+    if (usesVideo && temporaryExportSource) {
+      releaseStereoSplit(temporaryExportSource);
+      temporaryExportSource = null;
+    }
     session.cancelTask = exportTask.cancel;
     const exportBlob = await exportTask.promise;
 
@@ -1024,11 +1306,13 @@ async function handleExportConfirmed(
       exportBlob,
       format === "sbs"
         ? createSbsFileName(selectedFileName)
-        : format === "mp4"
+        : format === "live"
+          ? createMp4FileName(selectedFileName).replace(/\.mp4$/, ".MP.jpg")
+          : format === "mp4"
           ? createMp4FileName(selectedFileName)
           : createGifFileName(selectedFileName),
     );
-    showMessage("success", isEnglish.value ? "Downloaded" : "已下载");
+    showMessage("success", isEnglish.value ? "Download started" : "已开始下载");
     if (format === "gif") {
       state.settings.exportSize = exportSize as ExportSize;
       trackEvent("gif_export_success", {
@@ -1040,7 +1324,7 @@ async function handleExportConfirmed(
         size: exportSize,
         durationMs: Math.round(performance.now() - exportStartedAt),
       });
-    } else {
+    } else if (format === "sbs") {
       trackEvent("sbs_export_success", {
         durationMs: Math.round(performance.now() - exportStartedAt),
       });
@@ -1059,7 +1343,7 @@ async function handleExportConfirmed(
       return;
     }
 
-    trackEvent(
+    if (format !== "live" && format !== "photo") trackEvent(
       format === "gif"
         ? "gif_export_failure"
         : format === "mp4"
@@ -1097,6 +1381,10 @@ function handleExportCanceled() {
     activeExportSession = null;
     finishExporting();
     exportProgress.value = { stage: "preparing", progress: 0 };
+    // The dialog stays open. Resume any high-resolution probes interrupted by export.
+    if (Object.values(mp4Support.value).some(sizes => Object.values(sizes).includes(null))) {
+      void refreshMp4Support();
+    }
     return;
   }
 
@@ -1105,6 +1393,7 @@ function handleExportCanceled() {
 
 function handlePlaybackToggle() {
   const wasPlaying = state.settings.isPlaying;
+  if (manualView.value && wasPlaying) viewpoint.value = preview.value?.currentView() ?? 0;
   const wasWiggle = state.previewMode === "wiggle";
   togglePlayback();
   if (
@@ -1124,113 +1413,84 @@ onUnmounted(() => {
   invalidateActiveExportSession();
   releaseCurrentResources();
   currentSourceFile = null;
+  pairOriginals.value = undefined;
 });
+
+const alignmentLab = import.meta.env.DEV && new URLSearchParams(location.search).get("alignment") === "1";
+const method = ref<AlignmentMethod>("drag");
+const initialOffset = ref({ x: 0, y: 0 });
+const alignmentRevision = ref(0);
+function selectAlignment(next: AlignmentMethod) {
+  if (state.phase !== "preview") return;
+  cancelAutoAlignment();
+  if (state.previewMode === "wiggle") showAlignPreview();
+  method.value = next;
+  alignmentRevision.value++;
+  zoom.value = 1;
+}
+const uploader = ref<InstanceType<typeof UploadPanel>>()
+const guide = ref<HTMLDialogElement>()
+const zoom = ref(1)
+const preview = ref<InstanceType<typeof PreviewCanvas>>();
+const compositionPreview = shallowRef<ReturnType<InstanceType<typeof PreviewCanvas>['compositionPreview']>>();
+let resumeMotion = false;
+watch(() => state.stereoSplit, () => { savedCrop.value = undefined; });
+function openComposition() {
+  if (smoothPending.value || state.phase !== "preview") return;
+  const motion = preview.value?.compositionPreview();
+  if (!motion) return;
+  resumeMotion = state.settings.isPlaying;
+  if (resumeMotion) togglePlayback();
+  compositionPreview.value = motion;
+}
+function closeComposition() {
+  compositionPreview.value = undefined;
+  if (resumeMotion && !state.settings.isPlaying) togglePlayback();
+}
+function applyComposition(value?: Composition) {
+  if (value && state.stereoSplit) {
+    const bounds = compositionBounds(state.stereoSplit, state.settings);
+    const [w,h] = value.preset.split(':').map(Number);
+    const aspect = w && h ? w/h : (bounds.width*value.width)/(bounds.height*value.height);
+    savedCrop.value = {selection:value, bounds, aspect};
+  } else savedCrop.value = undefined;
+  zoom.value = 1;
+  closeComposition();
+}
+watch(showStageInput, () => { zoom.value = 1 })
 </script>
 
 <template>
-  <main class="app-shell">
-    <SiteHeader :locale="state.locale" @toggle-locale="toggleLocale" />
-
-    <section class="lab-intro" aria-labelledby="lab-title">
-      <div class="lab-intro-copy">
-        <h1 id="lab-title">3D Photo Lab</h1>
-        <p class="subtitle">
-          {{
-            isEnglish
-              ? "A tool for converting .mpo and SBS images into Wiggle GIFs or MP4 videos"
-              : "将 .mpo 和 SBS 图像转换为 Wiggle GIF 或 MP4 视频的工具"
-          }}
-        </p>
-        <p class="local-processing">
-          <span class="local-processing-dot" aria-hidden="true"></span>
-          {{
-            isEnglish
-              ? "Local processing — your images stay in this browser."
-              : "本地处理 — 图像只留在当前浏览器中。"
-          }}
-        </p>
-      </div>
-
-      <ol
-        class="guide-band"
-        :aria-label="isEnglish ? 'Four-step guide' : '四步指南'"
-      >
-        <li class="guide-band-intro">
-          <span class="guide-label">{{ isEnglish ? "GUIDE" : "指南" }}</span>
-          <span>{{
-            isEnglish
-              ? "Four steps from img to motion."
-              : "从图片到运动影像的四个步骤。"
-          }}</span>
-        </li>
-        <li class="guide-step">
-          <span class="guide-step-index">01</span>
-          <span class="guide-step-copy">
-            <strong>{{ isEnglish ? "Upload" : "上传" }}</strong>
-            <span>{{ isEnglish ? "Stereo image" : "立体图像" }}</span>
-          </span>
-        </li>
-        <li class="guide-step">
-          <span class="guide-step-index">02</span>
-          <span class="guide-step-copy">
-            <strong>{{ isEnglish ? "Align" : "对齐" }}</strong>
-            <span>{{ isEnglish ? "Images" : "图像" }}</span>
-          </span>
-        </li>
-        <li class="guide-step">
-          <span class="guide-step-index">03</span>
-          <span class="guide-step-copy">
-            <strong>{{ isEnglish ? "Preview" : "预览" }}</strong>
-            <span>{{ isEnglish ? "Wiggle motion" : "Wiggle 动效" }}</span>
-          </span>
-        </li>
-        <li class="guide-step">
-          <span class="guide-step-index">04</span>
-          <span class="guide-step-copy">
-            <strong>{{ isEnglish ? "Export" : "导出" }}</strong>
-            <span>{{ isEnglish ? "Result" : "结果" }}</span>
-          </span>
-        </li>
-      </ol>
-    </section>
-
-    <section
-      class="lab-workspace"
-      :aria-label="isEnglish ? '3D Photo Lab workspace' : '3D Photo Lab 工作区'"
-    >
+  <main class="app-shell" @dragover.prevent @drop.prevent :class="{ editing: adding || !showStageInput }" :lang="isEnglish ? 'en' : 'zh-CN'">
+    <SiteHeader :english="isEnglish" :editing="adding || !showStageInput" :adding="adding" :replacing="adding && !!state.stereoSplit" :motion="state.previewMode === 'wiggle'" :preparing="smoothPending"
+      :busy="reading || isLayoutChanging || state.phase !== 'preview' && !showStageInput || state.phase === 'loading'"
+      @toggle-locale="toggleLocale" @back="deleteImg" @resume="adding=false" @save="openExportDialog"
+      @guide="guide?.showModal()" @open="adding=true" />
+    <dialog class="guide" ref="guide">
+      <button @click="guide?.close()" :aria-label="isEnglish ? 'Close' : '关闭'">×</button>
+      <h2>{{ isEnglish ? 'Quick guide' : '使用指南' }}</h2>
+      <p>{{ isEnglish ? 'Choose two JPG/PNG photos or one stereo file (MPO or a combined image). Processing stays in your browser.' : '点击「开始创作」，选择或拖入两张 JPG / PNG 照片，或单个 MPO 文件、左右或上下拼接的立体图。照片仅在浏览器内处理。' }}</p>
+      <p>{{ isEnglish ? 'Open a sample and choose Smooth to explore different views with the slider. Adjust alignment to keep the subject steady, then choose a speed and export a GIF, MP4 or Android Motion Photo.' : '点击首页样片直接编辑。选择「平滑」后，拖动预览下方的视角滑块即可查看不同视角。在「调整对齐」中让主体重合，再选择播放速度，导出 GIF、MP4 或安卓实况照片。' }}</p>
+    </dialog>
+    <button v-if="alignmentLab && showStageInput && !adding" class="lab-entry" :disabled="state.phase==='loading'" @click="uploader?.demo()">
+      {{ isEnglish ? 'Alignment lab · Try a sample →' : '对齐实验 · 试用样片 →' }}
+    </button>
+    <UploadPanel v-if="adding || showStageInput" ref="uploader" :disabled="reading || state.phase === 'loading'"
+      :locale="state.locale" :adding="adding" :replacing="!!state.stereoSplit"
+      @start="adding=true" @cancel="adding=false"
+      @edit-sample="(file, offset) => handleFileAccepted(file, undefined, offset)"
+      @file-accepted="handleFileAccepted" @pair-accepted="handleFileAccepted" @invalid-pair="invalidPair" @file-rejected="setUploadRejectedError"/>
+    <section v-if="!showStageInput" v-show="!adding" class="lab-workspace" @dragover.prevent @drop.prevent="replaceDrop">
       <div class="workbench-zone">
         <section
           class="preview-workspace"
           :aria-label="isEnglish ? 'Preview stage' : '预览舞台'"
         >
-          <div class="preview-stage-shell">
-            <div class="stage-caption">
-              <span class="stage-caption-label">
-                {{
-                  state.previewMode === "wiggle"
-                    ? isEnglish
-                      ? "WIGGLE STAGE"
-                      : "Wiggle 舞台"
-                    : isEnglish
-                      ? "ALIGNMENT STAGE"
-                      : "对齐舞台"
-                }}
-              </span>
-              <span class="stage-caption-note">
-                {{
-                  state.previewMode === "wiggle"
-                    ? isEnglish
-                      ? "Preview depth motion"
-                      : "预览深度运动"
-                    : isEnglish
-                      ? "Calibrate the pair"
-                      : "校准左右眼画面"
-                }}
-              </span>
-            </div>
-
+          <div class="preview-stage-shell" :style="{ '--zoom': zoom }">
             <PreviewCanvas
+              ref="preview" :crop="crop"
               v-if="state.previewMode === 'wiggle'"
+              @preparing="smoothPending = $event" @failed="smoothFailed"
               :phase="state.phase"
               :selected-file="state.selectedFile"
               :processed-image="state.processedImage"
@@ -1240,29 +1500,20 @@ onUnmounted(() => {
             />
 
             <div v-else class="alignment-preview-wrap">
-              <AlignmentPreviewPanel
+              <SubjectAlignment v-if="alignmentLab && state.stereoSplit && autoAlignmentStatus !== 'running'"
+                :key="alignmentRevision" :pair="state.stereoSplit" :english="isEnglish"
+                :settings="state.settings" :method="method" :disabled="state.phase !== 'preview' || isLayoutChanging"
+                @manual="cancelAutoAlignment" @change="handleAlignmentChanged"
+                @preview="zoom = 1; handleCreateWiggle()" @overlay="selectAlignment('drag')" />
+              <AlignmentPreviewPanel v-else
                 :phase="state.phase"
                 :stereo-split="state.stereoSplit"
                 :settings="state.settings"
                 :locale="state.locale"
                 :auto-alignment-status="autoAlignmentStatus"
-              >
-                <template #stage-input>
-                  <div v-if="showStageInput" class="stage-input-entry">
-                    <UploadPanel
-                      :disabled="
-                        state.phase === 'loading' || state.phase === 'exporting'
-                      "
-                      :is-loading="state.phase === 'loading'"
-                      :locale="state.locale"
-                      :selected-file="state.selectedFile"
-                      @file-accepted="handleFileAccepted"
-                      @file-rejected="setUploadRejectedError"
-                    />
-                  </div>
-                </template>
-              </AlignmentPreviewPanel>
+              />
               <button
+                v-if="state.detection?.format !== 'pair'"
                 class="layout-toggle"
                 type="button"
                 :disabled="
@@ -1299,6 +1550,23 @@ onUnmounted(() => {
               </button>
             </div>
           </div>
+          <div class="transport">
+            <button v-if="state.previewMode === 'wiggle'" :disabled="state.phase !== 'preview'" @click="handlePlaybackToggle">
+              {{ state.settings.isPlaying ? (isEnglish ? 'Ⅱ  Pause' : 'Ⅱ  暂停') : (isEnglish ? '▶  Play' : '▶  播放') }}
+            </button>
+            <label v-if="manualView" class="view-scrub">
+              {{ isEnglish ? 'L' : '左' }}
+              <input type="range" min="0" :max="SMOOTH_STEPS" :value="viewpoint"
+                :class="{automatic:state.settings.isPlaying}" :aria-label="isEnglish?'Viewpoint':'视角'"
+                :disabled="smoothPending || state.phase !== 'preview'" @input="seekView" @click="seekView"/>
+              {{ isEnglish ? 'R' : '右' }}
+            </label>
+            <span v-else-if="crop && state.previewMode === 'wiggle'">{{ isEnglish ? 'Crop applied' : '已应用构图' }} · {{ crop.preset === 'free' ? (isEnglish ? 'Free' : '自由') : crop.preset === 'original' ? (isEnglish ? 'Original' : '原比例') : crop.preset }}</span>
+            <span v-else>{{ state.selectedFile?.name }}</span>
+            <svg v-if="state.previewMode === 'wiggle'" class="zoom-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15l7 7M6 10h8M10 6v8"/></svg>
+            <input type="range" min="1" max="3" step="0.1" v-model.number="zoom" :aria-label="isEnglish ? 'Zoom' : '缩放'"/>
+            <button @click="zoom = 1">{{ Math.round(zoom * 100) }}%</button>
+          </div>
         </section>
 
         <section
@@ -1306,25 +1574,28 @@ onUnmounted(() => {
           :aria-label="isEnglish ? 'Controls' : '控制'"
         >
           <ControlPanel
+            :preparing="smoothPending"
+            @compose="openComposition"
             :settings="state.settings"
             :is-wiggle-mode="state.previewMode === 'wiggle'"
             :alignment-limit="alignmentLimit"
             :locale="state.locale"
-            :disabled="state.phase !== 'preview'"
+            :disabled="state.phase !== 'preview' || isLayoutChanging"
             @alignment-changed="handleAlignmentChanged"
             @overlay-opacity-changed="handleOverlayOpacityChanged"
             @alignment-reset="handleAlignmentReset"
-            @create-wiggle-requested="handleCreateWiggle"
-            @playback-toggled="handlePlaybackToggle"
+            :lab-method="alignmentLab ? method : undefined"
+            @method="selectAlignment"
+            @create-wiggle-requested="alignmentLab && (zoom = 1); handleCreateWiggle()"
             @swap-eyes-toggled="toggleSwapEyes"
             @speed-changed="setSpeed"
-            @intermediate-frame-toggled="toggleIntermediateFrames"
+            @motion-changed="changeMotion"
             @align-preview-requested="showAlignPreview"
-            @export-dialog-requested="openExportDialog"
-            @clear-img-requested="deleteImg"
           />
         </section>
 
+        <CompositionEditor v-if="compositionPreview" :motion="compositionPreview" :initial="crop" :english="isEnglish"
+          @cancel="closeComposition" @apply="applyComposition" />
         <div
           v-if="state.phase === 'creating'"
           class="workspace-loading"
@@ -1332,7 +1603,7 @@ onUnmounted(() => {
           aria-live="polite"
         >
           <span class="loading-indicator" aria-hidden="true" />
-          {{ isEnglish ? "Creating Wiggle" : "正在创建 Wiggle" }}
+          {{ isEnglish ? "Preparing motion preview" : "正在准备动效预览" }}
         </div>
       </div>
     </section>
@@ -1348,8 +1619,11 @@ onUnmounted(() => {
       :initial-size="state.settings.exportSize"
       :is-exporting="state.phase === 'exporting'"
       :is-mpo="isMpoInput"
+      :preview-crop="Boolean(crop)"
+      :photo-plan="photoPlan"
+      :full-photo-plan="fullPhotoPlan"
       :locale="state.locale"
-      :gif-frame-count="state.settings.intermediateFrames !== false ? 4 : 2"
+      :gif-frame-count="motionCount"
       :gif-source-dimensions="gifSourceDimensions"
       :crop-overlap-gif-memory-plans="cropOverlapGifMemoryPlans"
       :full-frame-gif-memory-plans="fullFrameGifMemoryPlans"

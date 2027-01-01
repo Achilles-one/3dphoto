@@ -6,7 +6,7 @@ import type {
 } from '@/types/export';
 import type { StereoSplitResult } from '@/types/stereo';
 
-import { createWiggleFrameSequence } from './frameSequence.ts';
+import { SMOOTH_STEPS, smoothIndex, smoothDelays, createWiggleFrameSequence } from './frameSequence.ts';
 import {
   drawWiggleFrame,
   getFrameGeometry,
@@ -71,6 +71,69 @@ function drawFrame(
   canvas.width = 1;
   canvas.height = 1;
   return imageData;
+}
+
+type Dimensions = { width: number; height: number };
+
+export function smoothDimensions(width: number, height: number) {
+  const scale = Math.min(1, 640 / Math.max(width, height));
+  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+}
+
+export function prepareSmooth(
+  source: StereoSplitResult, settings: WiggleSettings, dimensions: Dimensions,
+  progress?: (fraction: number) => void,
+) {
+  const size = smoothDimensions(dimensions.width, dimensions.height);
+  const endpoints = createWiggleFrameSequence(false);
+  const draw = (target: Dimensions) => endpoints.map(frame =>
+    drawFrame(source, settings, target, frame));
+  const pair = draw(dimensions);
+  const analysis = size.width === dimensions.width && size.height === dimensions.height
+    ? pair : draw(size);
+  const worker = new Worker(new URL('../workers/smoothWorker.js', import.meta.url), { type: 'module' });
+  let rejectTask: (error: Error) => void;
+  const promise = new Promise<ImageData[]>((resolve, reject) => {
+    rejectTask = reject;
+    const images: ImageData[] = [];
+    worker.onmessage = ({ data }: MessageEvent<ImageData>) => {
+      images.push(data);
+      progress?.(images.length / (SMOOTH_STEPS + 1));
+      if (images.length === SMOOTH_STEPS + 1) {
+        const ends = images.splice(SMOOTH_STEPS - 1);
+        resolve([ends[0]!, ...images, ends[1]!]);
+      }
+    };
+    worker.onerror = event => reject(new Error(event.message || 'Interpolation failed'));
+    worker.onmessageerror = () => reject(new Error('Invalid smooth frame'));
+    const buffers = new Set([...pair, ...analysis].map(img => img.data.buffer as ArrayBuffer));
+    worker.postMessage({ pair, analysis, steps: SMOOTH_STEPS }, [...buffers]);
+  }).finally(() => worker.terminate());
+  return { promise, cancel() { worker.terminate(); rejectTask(new ExportCanceledError()); } };
+}
+
+export function exportSmooth(
+  source: StereoSplitResult, settings: WiggleSettings, dimensions: Dimensions,
+  gif: boolean, encode: (frames: GifFramePayload[]) => GifExportTask,
+  progress?: (value: GifExportProgress) => void,
+): GifExportTask {
+  const task = prepareSmooth(source, settings, dimensions,
+    value => progress?.({ stage: 'preparing', progress: value }));
+  let encoding: GifExportTask | undefined;
+  let canceled = false;
+  const promise = task.promise.then(images => {
+    if (canceled) throw new ExportCanceledError();
+    const frames = smoothDelays(settings.smoothCycleMs ?? 800, gif).map((delay, i) => ({
+      ...dimensions, delay, data: images[smoothIndex(i)]!.data,
+    }));
+    encoding = encode(frames);
+    return encoding.promise;
+  });
+  return { promise, cancel() {
+    canceled = true;
+    if (encoding) encoding.cancel();
+    else task.cancel();
+  } };
 }
 
 export function createGifFrames(
@@ -176,7 +239,7 @@ function encodeGifInWorker(
     const transferables = frames.map((frame) => frame.data.buffer as ArrayBuffer);
     const request: GifWorkerRequest = { type: 'encode', frames };
     try {
-      activeWorker.postMessage(request, transferables);
+      activeWorker.postMessage(request, [...new Set(transferables)]);
     } catch (error) {
       finish();
       reject(error);
@@ -203,7 +266,7 @@ export function exportGif(
   onProgress?: (progress: GifExportProgress) => void,
   maxMemoryBytes = STANDARD_MEMORY_BUDGET.maxWorkingMemoryBytes,
 ): GifExportTask {
-  if (estimateGifEncodingMemoryBytes(stereoSplit, exportSize) > maxMemoryBytes) {
+  if (estimateGifEncodingMemoryBytes(stereoSplit, exportSize, settings.smooth) > maxMemoryBytes) {
     return {
       promise: Promise.reject(new MemoryBudgetExceededError()),
       cancel: () => undefined,
@@ -211,6 +274,10 @@ export function exportGif(
   }
 
   try {
+    if (settings.smooth) {
+      return exportSmooth(stereoSplit, settings, getExportDimensions(stereoSplit.leftView, exportSize),
+        true, frames => encodeGifInWorker(frames, onProgress), onProgress);
+    }
     const frames = createGifFrames(stereoSplit, settings, exportSize, onProgress);
     return encodeGifInWorker(frames, onProgress);
   } catch (error) {

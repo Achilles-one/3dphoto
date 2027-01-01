@@ -13,23 +13,50 @@ const props = defineProps<{
   autoAlignmentStatus: 'idle' | 'running' | 'success' | 'failed';
 }>();
 
+const stage = ref<HTMLDivElement | null>(null);
 const canvasElement = ref<HTMLCanvasElement | null>(null);
+const lens = ref<HTMLCanvasElement | null>(null);
+const pinned = ref(false);
+const target = ref<{x:number; y:number} | null>(null);
+function drawLens() {
+  const c=canvasElement.value, l=lens.value, p=target.value;
+  if (!c || !l || !p || !c.clientWidth || !c.clientHeight) return;
+  const ctx=l.getContext('2d')!;
+  const edge=48*c.width/c.clientWidth;
+  ctx.fillStyle='#101214'; ctx.fillRect(0,0,288,288);
+  ctx.drawImage(c,p.x*c.width-edge/2,p.y*c.height-edge/2,edge,edge,0,0,288,288);
+}
+function inspect(event: MouseEvent) {
+  if (pinned.value || !canvasElement.value) return;
+  const rect=canvasElement.value.getBoundingClientRect();
+  target.value={x:(event.clientX-rect.left)/rect.width,y:(event.clientY-rect.top)/rect.height};
+  drawLens();
+}
+function pin(event: MouseEvent) {
+  if (pinned.value) { pinned.value=false; target.value=null; return; }
+  inspect(event);
+  pinned.value=true;
+}
+watch(()=>props.stereoSplit,()=>{pinned.value=false;target.value=null});
 let renderer: AlignmentRenderer | null = null;
 let rendererCanvas: HTMLCanvasElement | null = null;
 let resizeObserver: ResizeObserver | null = null;
 
 function resizeCanvas() {
-  if (!canvasElement.value || !renderer) {
+  if (!stage.value || !renderer) {
     return;
   }
 
-  const { width, height } = canvasElement.value.getBoundingClientRect();
+  // The canvas has explicit pixel dimensions and may be zoomed or hidden.
+  const { clientWidth: width, clientHeight: height } = stage.value;
+  if (!width || !height) return;
   renderer.setSize(width, height);
+  drawLens();
 }
 
 function initializeRenderer() {
   const canvas = canvasElement.value;
-  if (!canvas) {
+  if (!canvas || !stage.value) {
     return;
   }
 
@@ -42,7 +69,7 @@ function initializeRenderer() {
   renderer = new AlignmentRenderer(canvas);
   rendererCanvas = canvas;
   resizeObserver = new ResizeObserver(resizeCanvas);
-  resizeObserver.observe(canvas);
+  resizeObserver.observe(stage.value);
   resizeCanvas();
 }
 
@@ -52,6 +79,7 @@ function renderAlignment() {
   }
 
   renderer.render(props.stereoSplit, props.settings);
+  drawLens();
 }
 
 onMounted(async () => {
@@ -86,15 +114,21 @@ watch(
 
 <template>
   <section class="alignment-panel preview-stage-panel preview-state" :aria-label="locale === 'en' ? 'Alignment preview' : '对齐预览'">
-    <div class="align-stage">
+    <div ref="stage" class="align-stage">
       <slot name="stage-input" />
       <template v-if="phase === 'loading'">{{ locale === 'en' ? 'Preparing alignment preview…' : '正在准备对齐预览…' }}</template>
       <template v-else-if="stereoSplit">
         <canvas
           ref="canvasElement"
           class="alignment-canvas"
+          @pointermove="inspect" @pointerleave="!pinned && (target=null)" @click="pin"
+          :title="locale==='en' ? 'Click to pin or release the magnifier' : '点击锁定或关闭放大镜'"
           :aria-label="locale === 'en' ? 'Overlapped left and right views' : '左右眼叠加画面'"
         />
+        <div class="align-loupe" v-show="target" :class="{opposite:target && target.x<.5}">
+          <canvas ref="lens" width="288" height="288"/>
+          <button v-if="pinned" @click="pinned=false;target=null">{{ locale==='en'?'Unpin ×':'取消锁定 ×' }}</button>
+        </div>
         <p
           v-if="autoAlignmentStatus !== 'idle'"
           class="auto-alignment-status"

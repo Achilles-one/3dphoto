@@ -1,58 +1,35 @@
 <script setup lang="ts">
-import { computed } from "vue";
-
-import type { Locale } from "@/types/app";
-
-const props = withDefaults(
-  defineProps<{
-    locale: Locale;
-    activeSection?: "lab";
-  }>(),
-  {
-    activeSection: "lab",
-  },
-);
-
-const emit = defineEmits<{
-  (event: "toggle-locale"): void;
-}>();
-
-const isEnglish = computed(() => props.locale === "en");
+defineProps<{ english: boolean; editing: boolean; adding:boolean; replacing:boolean; busy: boolean; motion: boolean; preparing: boolean }>()
+defineEmits(['toggleLocale','back','resume','save','guide','open'])
 </script>
 
 <template>
-  <header
-    class="site-header"
-    :aria-label="isEnglish ? 'Achilles Cat navigation' : 'Achilles Cat 导航'"
-  >
-    <span class="site-brand">ACHILLES CAT</span>
-
-    <nav class="site-nav" :aria-label="isEnglish ? 'Sections' : '栏目'">
-      <span class="site-nav-item is-future">{{ isEnglish ? "Works" : "作品" }}</span>
-      <span class="site-nav-item is-future">{{ isEnglish ? "Archive" : "档案" }}</span>
-      <span class="site-nav-item is-future">MiuMiu</span>
-      <span
-        class="site-nav-item"
-        :class="{ 'is-active': activeSection === 'lab' }"
-        aria-current="page"
-      >
-        Lab
-      </span>
+  <header class="mast">
+    <component :is="editing ? 'button' : 'div'" class="signature" :disabled="editing && busy"
+      :aria-label="editing ? (english ? 'Wiggy · Home' : 'Wiggy · 返回首页') : undefined"
+      @click="editing && $emit('back')">
+      <img src="/favicon.svg?wiggy" alt="" /> Wiggy
+    </component>
+    <button v-if="replacing" class="resume" :disabled="busy" @click="$emit('resume')">← {{ english ? 'Resume editing' : '返回编辑' }}</button>
+    <button v-else-if="editing" :disabled="busy" @click="$emit('back')" :aria-label="english?'Home':'返回首页'">← <span>{{ english ? 'Home' : '首页' }}</span></button>
+    <button v-if="editing && !adding" :disabled="busy" @click="$emit('open')" :aria-label="english?'Start creating':'开始创作'">＋ <span>{{ english ? 'Start creating' : '开始创作' }}</span></button>
+    <nav>
+      <button v-if="!editing || (adding && !replacing)" @click="$emit('guide')">{{ english ? 'Guide' : '使用指南' }}</button>
+      <button @click="$emit('toggleLocale')">{{ english ? '中文' : 'EN' }}</button>
+      <button v-if="editing && !adding && motion" class="bright" :disabled="busy || preparing" @click="$emit('save')">↑ {{ english ? 'Export' : '导出' }}</button>
     </nav>
-
-    <div class="site-utilities">
-      <button
-        type="button"
-        class="text-action locale-toggle"
-        :aria-label="isEnglish ? 'Switch language' : '切换语言'"
-        @click="emit('toggle-locale')"
-      >
-        {{ isEnglish ? "EN / 中文" : "中文 / EN" }}
-      </button>
-      <span class="site-settings">
-        {{ isEnglish ? "Settings" : "设置" }}
-        <span class="status-dot" aria-hidden="true"></span>
-      </span>
-    </div>
   </header>
 </template>
+
+<style scoped>
+@media(max-width:760px) {
+  .editing .mast > button:not(.signature,.resume) { font-size:21px; min-width:32px; }
+  .mast .resume { font-size:14px; color:var(--color-accent); }
+  .mast > button span { display:none; }
+  .mast nav { gap:10px; }
+}
+@media(max-width:380px) {
+  .editing .mast { gap:6px; }
+  .editing .signature { font-size:19px; }
+}
+</style>

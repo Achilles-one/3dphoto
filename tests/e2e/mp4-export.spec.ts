@@ -72,35 +72,32 @@ function createSyntheticSbsPng() {
 }
 
 async function uploadSyntheticSbs(page: Page) {
-  await page.locator('input[type="file"]').setInputFiles({
+  await page.getByRole('button', { name: /开始创作/ }).click();
+  await page.locator('.import-stage > input[type=file]').setInputFiles({
     name: 'synthetic-sbs.png',
     mimeType: 'image/png',
     buffer: createSyntheticSbsPng(),
   });
-  await expect(page.getByRole('button', { name: '创建 Wiggle' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: '调整对齐' })).toBeEnabled();
 }
 
 async function openMp4Dialog(page: Page, options: { speed: number; intermediate: boolean }) {
   await uploadSyntheticSbs(page);
-  await page.getByRole('button', { name: '创建 Wiggle' }).click();
-  await expect(page.getByRole('button', { name: '下载' })).toBeEnabled();
-
-  const speed = page.getByLabel('每帧间隔，100 到 2000 毫秒');
+  await page.getByRole('button', { name: options.intermediate ? '叠化' : '经典', exact: true }).click();
+  const speed = page.getByRole('spinbutton', { name: '每帧间隔' });
   await speed.fill(String(options.speed));
   await speed.press('Tab');
-  const intermediate = page.getByRole('button', { name: '中间帧' });
-  if (options.intermediate && await intermediate.getAttribute('aria-pressed') === 'false') {
-    await intermediate.click();
-  }
-
-  await page.getByRole('button', { name: '下载' }).click();
+  await page.getByRole('button', { name: /导出/ }).click();
   const mp4 = page.locator('input[name="export-format"][value="mp4"]');
   await expect(mp4).toBeEnabled();
   await mp4.check();
+  // Keep the original dimension contract independent of automatic alignment.
+  await page.locator('.framing summary').click();
+  await page.locator('input[value="full-frame"]').check();
 }
 
-async function inspectMp4(path: string) {
-  const bytes = await readFile(path);
+async function inspectMp4(path: string | Buffer) {
+  const bytes = typeof path === 'string' ? await readFile(path) : path;
   const input = new Input({ source: new BlobSource(new Blob([bytes])), formats: ALL_FORMATS });
   try {
     const videoTracks = await input.getVideoTracks();
@@ -156,14 +153,14 @@ function verifyWithFfprobe(path: string) {
 
 async function exportAndVerify(
   page: Page,
-  size: '1080' | '1440',
+  size: '1080' | '1440' | '2160',
   expected: { width: number; height: number; frames: number; duration: number },
 ) {
   const sizeOption = page.locator(`input[name="mp4-size"][value="${size}"]`);
   await expect(sizeOption).toBeEnabled();
   await sizeOption.check();
   const downloadPromise = page.waitForEvent('download');
-  await page.getByRole('button', { name: '确认下载' }).click();
+  await page.getByRole('button', { name: '导出 MP4' }).click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toMatch(/-wiggle\.mp4$/);
   const path = await download.path();
@@ -214,9 +211,10 @@ test('aligns a known translated subject under the production CSP', async ({ page
 
   await page.goto('/');
   await uploadSyntheticSbs(page);
+  await page.getByRole('button', { name: '调整对齐' }).click();
   await expect(page.locator('.auto-alignment-status')).toHaveText('已自动对齐，可继续微调', { timeout: 15_000 });
-  const alignmentX = Number(await page.getByLabel('水平偏移').inputValue());
-  const alignmentY = Number(await page.getByLabel('垂直偏移').inputValue());
+  const alignmentX = Number(await page.getByRole('spinbutton', { name: '水平偏移' }).inputValue());
+  const alignmentY = Number(await page.getByRole('spinbutton', { name: '垂直偏移' }).inputValue());
   expect(alignmentX).toBeGreaterThanOrEqual(SYNTHETIC_PREVIEW_ALIGNMENT_X - 2);
   expect(alignmentX).toBeLessThanOrEqual(SYNTHETIC_PREVIEW_ALIGNMENT_X + 2);
   expect(alignmentY).toBeGreaterThanOrEqual(SYNTHETIC_PREVIEW_ALIGNMENT_Y - 2);
@@ -236,8 +234,7 @@ test('disables MP4 while preserving GIF when WebCodecs H.264 is unavailable', as
   });
   const page = await newConfiguredPage(context);
   await uploadSyntheticSbs(page);
-  await page.getByRole('button', { name: '创建 Wiggle' }).click();
-  await page.getByRole('button', { name: '下载' }).click();
+  await page.getByRole('button', { name: /导出/ }).click();
   await expect(page.locator('input[name="export-format"][value="mp4"]')).toBeDisabled();
   await expect(page.locator('input[name="export-format"][value="gif"]')).toBeEnabled();
 });
@@ -269,12 +266,14 @@ test('cancels a pending MP4 worker without downloading and keeps the dialog open
   });
   let downloaded = false;
   page.on('download', () => { downloaded = true; });
-  await page.getByRole('button', { name: '确认下载' }).click();
+  await page.getByRole('button', { name: '导出 MP4' }).click();
   await page.getByRole('button', { name: '取消导出' }).click();
   await expect(page.getByRole('dialog')).toBeVisible();
-  await expect(page.getByRole('button', { name: '确认下载' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: '导出 MP4' })).toBeEnabled();
   await page.waitForTimeout(500);
   expect(downloaded).toBe(false);
+  await page.unroute(/\/assets\/mp4Worker-[^/]+\.js$/);
+  await exportAndVerify(page, '1080', { width:972, height:1080, frames:50, duration:2 });
 });
 
 test('invalidates a pending MP4 export when the source is deleted', async ({ page }) => {
@@ -285,16 +284,137 @@ test('invalidates a pending MP4 export when the source is deleted', async ({ pag
   });
   let downloaded = false;
   page.on('download', () => { downloaded = true; });
-  await page.getByRole('button', { name: '确认下载' }).click();
+  await page.getByRole('button', { name: '导出 MP4' }).click();
   await expect(page.getByRole('button', { name: '取消导出' })).toBeVisible();
   await page.evaluate(() => {
-    const deleteButton = [...document.querySelectorAll('button')]
-      .find((button) => button.textContent?.trim() === '删除') as HTMLButtonElement | undefined;
-    if (!deleteButton) throw new Error('Delete button is unavailable.');
-    deleteButton.disabled = false;
-    deleteButton.click();
+    // Force a source reset during export, even though the UI normally locks navigation.
+    const home = document.querySelector<HTMLButtonElement>('button.signature')!;
+    home.disabled = false;
+    home.click();
   });
   await page.waitForTimeout(500);
   expect(downloaded).toBe(false);
-  await expect(page.getByText('上传 3D 照片', { exact: true }).first()).toBeVisible();
+  await expect(page.locator('.landing')).toBeVisible();
+});
+
+test('layout decoding cannot strand navigation after a concurrent drop', async ({ page }) => {
+  await page.goto('/');
+  await uploadSyntheticSbs(page);
+  await page.getByRole('button', { name: '调整对齐' }).click();
+  await page.evaluate(() => {
+    const decode = window.createImageBitmap.bind(window);
+    window.createImageBitmap = (async (file: Blob) => {
+      window.createImageBitmap = decode;
+      await new Promise<void>(resolve => window.addEventListener('resume-decode', () => resolve(), { once: true }));
+      return decode(file);
+    }) as typeof createImageBitmap;
+  });
+  await page.locator('.layout-toggle').click();
+  await page.locator('.lab-workspace').evaluate(el => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File(['bad'], 'invalid.jpg', { type:'image/jpeg' }));
+    el.dispatchEvent(new DragEvent('drop', { bubbles:true, dataTransfer }));
+    window.dispatchEvent(new Event('resume-decode'));
+  });
+  await expect(page.locator('.import-stage')).toHaveCount(0);
+  await expect(page.getByRole('button', { name:'开始创作', exact:true })).toBeEnabled();
+});
+
+test('mobile alignment survives failed import, repeated replacements and English navigation', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto('/');
+  const noOverflow = async () => expect(await page.evaluate(() =>
+    document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await noOverflow();
+  // Hold only the original pair to check that both backing stores are released.
+  const originalEyes = await page.evaluateHandle(() => {
+    const eyes: HTMLCanvasElement[] = [];
+    const encode = HTMLCanvasElement.prototype.toDataURL;
+    HTMLCanvasElement.prototype.toDataURL = function (...args) {
+      if (this.width === 600 && args[0] === 'image/jpeg') eyes.push(this);
+      if (eyes.length === 2) HTMLCanvasElement.prototype.toDataURL = encode;
+      return encode.apply(this, args);
+    };
+    return eyes;
+  });
+  await uploadSyntheticSbs(page);
+  await page.getByRole('button', { name:'调整对齐' }).click();
+  const canvas = page.locator('.alignment-canvas');
+  const pixels = () => canvas.evaluate((c: HTMLCanvasElement) => {
+    const data = c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data;
+    return { width:c.width, height:c.height, values:Array.from(data.filter((_,i) => i % 512 === 0)) };
+  });
+  await expect.poll(async () => (await pixels()).width).toBeGreaterThan(100);
+  const before = await pixels();
+  expect(new Set(before.values).size).toBeGreaterThan(10);
+  await page.getByRole('button', { name:'开始创作', exact:true }).click();
+  await page.locator('.import-stage > input').setInputFiles({
+    name:'broken.jpg', mimeType:'image/jpeg', buffer:Buffer.from('broken'),
+  });
+  await expect(page.getByText(/3DP-I002/)).toBeVisible();
+  await page.getByRole('button', { name:/返回编辑/ }).click();
+  await expect.poll(pixels).toEqual(before);
+  await page.getByRole('button', { name:'EN', exact:true }).click();
+  for (const i of [1,2,3]) {
+    await page.getByRole('button', { name:'Start creating', exact:true }).click();
+    await noOverflow();
+    await page.locator('.import-stage > input').setInputFiles({
+      name:'pair-' + i + '.png', mimeType:'image/png', buffer:createSyntheticSbsPng(),
+    });
+    await expect(page.locator('.transport')).toContainText('pair-' + i + '.png');
+    await expect(page.locator('.rhythms')).toBeVisible();
+    await noOverflow();
+  }
+  expect(await originalEyes.evaluate(eyes => eyes.map(c => [c.width,c.height]))).toEqual([[1,1],[1,1]]);
+  await originalEyes.dispose();
+  await page.locator('.signature').click();
+  await expect(page.locator('.landing')).toBeVisible();
+  await noOverflow();
+});
+
+test('manual smooth view still exports a complete motion photo', async ({ page }) => {
+  await page.goto('/');
+  await uploadSyntheticSbs(page);
+  await page.getByRole('button', { name:'平滑', exact:true }).click();
+  await page.getByRole('slider', { name:'视角' }).fill('6');
+  await expect(page.locator('.transport')).toContainText('播放');
+  await page.getByRole('button', { name:/导出/ }).click();
+  await page.locator('input[value=live]').check();
+  await page.locator('input[name=mp4-size][value="1080"]').check();
+  const pending = page.waitForEvent('download');
+  await page.getByRole('button', { name:'导出 实况照片' }).click();
+  const file = await pending;
+  expect(file.suggestedFilename()).toMatch(/\.MP\.jpg$/);
+  const bytes = await readFile(await file.path());
+  const length = Number(bytes.toString('utf8',0,4096).match(/OpCamera:VideoLength="(\d+)"/)?.[1]);
+  expect(length).toBeGreaterThan(0);
+  expect(bytes.toString('ascii',bytes.length-length+4,bytes.length-length+8)).toBe('ftyp');
+  const video = await inspectMp4(bytes.subarray(-length));
+  expect(video.frameDurations).toHaveLength(72);
+  expect(video.duration).toBeCloseTo(2.4, 4);
+  expect(Math.max(video.width,video.height)).toBe(1080);
+  await expect(page.getByRole('slider', { name:'视角' })).toHaveValue('6');
+});
+
+test('streams large video at source size without upscaling', async ({ page }) => {
+  await page.goto('/');
+  await openMp4Dialog(page, { speed:200, intermediate:false });
+  await exportAndVerify(page, '2160', { width:1440, height:1600, frames:50, duration:2 });
+});
+
+test('failed encoding keeps the editor usable for a clean retry', async ({ page }) => {
+  await page.goto('/');
+  await openMp4Dialog(page, { speed:200, intermediate:false });
+  const worker = /\/assets\/mp4Worker-[^/]+\.js$/;
+  await page.route(worker, route => route.fulfill({
+    contentType:'text/javascript',
+    body:"self.onmessage=()=>postMessage({type:'failure',message:'test failure'})",
+  }), { times:1 });
+  await page.locator('.export-dialog .primary-action').click();
+  await expect(page.getByText(/3DP-E001/)).toBeVisible();
+  await page.locator('.mast .bright').click();
+  await page.locator('.framing summary').click();
+  await page.locator('input[value="full-frame"]').check();
+  await exportAndVerify(page,'1080',{width:972,height:1080,frames:50,duration:2});
+  await expect(page.getByText(/3DP-E001/)).toHaveCount(0, { timeout:1000 });
 });
