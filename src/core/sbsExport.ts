@@ -12,6 +12,7 @@ import {
   STANDARD_MEMORY_BUDGET,
 } from './memoryBudget.ts';
 import { getOrderedViews } from './renderGeometry.ts';
+import { getSbsCropPlan } from './exportFraming.ts';
 
 export class SbsDimensionsMismatchError extends Error {
   constructor() {
@@ -20,12 +21,16 @@ export class SbsDimensionsMismatchError extends Error {
   }
 }
 
-export function getSbsOutputDimensions(stereoSplit: StereoSplitResult) {
+export function getSbsOutputDimensions(stereoSplit: StereoSplitResult, settings?: WiggleSettings) {
   const { leftView, rightView } = stereoSplit;
   if (leftView.width !== rightView.width || leftView.height !== rightView.height) {
     return null;
   }
 
+  if (settings?.exportCrop) {
+    const {width,height} = getSbsCropPlan(stereoSplit, settings).dimensions;
+    return {width: width*2, height};
+  }
   return {
     width: leftView.width + rightView.width,
     height: leftView.height,
@@ -53,14 +58,15 @@ export function exportSbs(
 ): GifExportTask {
   const [firstView, secondView] = getOrderedViews(stereoSplit, settings);
 
-  if (!getSbsOutputDimensions(stereoSplit)) {
+  const output = getSbsOutputDimensions(stereoSplit, settings);
+  if (!output) {
     return {
       promise: Promise.reject(new SbsDimensionsMismatchError()),
       cancel: () => undefined,
     };
   }
 
-  if (estimateSbsEncodingMemoryBytes(stereoSplit) > maxMemoryBytes) {
+  if (estimateSbsEncodingMemoryBytes(stereoSplit, output) > maxMemoryBytes) {
     return {
       promise: Promise.reject(new MemoryBudgetExceededError()),
       cancel: () => undefined,
@@ -79,17 +85,24 @@ export function exportSbs(
         throw new Error('Canvas 2D context is unavailable.');
       }
 
-      canvas.width = firstView.width + secondView.width;
-      canvas.height = firstView.height;
-      context.imageSmoothingEnabled = false;
-      context.drawImage(firstView.canvas, 0, 0, firstView.width, firstView.height);
-      context.drawImage(
-        secondView.canvas,
-        firstView.width,
-        0,
-        secondView.width,
-        secondView.height,
-      );
+      canvas.width = output.width;
+      canvas.height = output.height;
+      if (settings.exportCrop) {
+        const plan = getSbsCropPlan(stereoSplit, settings);
+        const {width,height} = plan.dimensions;
+        context.imageSmoothingQuality = 'high';
+        for (const [i,view] of [firstView,secondView].entries()) {
+          const rect = i === 0 ? plan.first : plan.second;
+          // Explicit source rectangles prevent either eye crossing the seam.
+          const sx = view.width / rect.width, sy = view.height / rect.height;
+          context.drawImage(view.canvas, -rect.x*sx, -rect.y*sy, width*sx, height*sy,
+            i*width, 0, width, height);
+        }
+      } else {
+        context.imageSmoothingEnabled = false;
+        context.drawImage(firstView.canvas, 0, 0, firstView.width, firstView.height);
+        context.drawImage(secondView.canvas, firstView.width, 0, secondView.width, secondView.height);
+      }
       onProgress?.({ stage: 'encoding', progress: 0.7 });
       const blob = await canvasToBlob(canvas);
 

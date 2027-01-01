@@ -89,3 +89,16 @@ export function createProcessedImageInfo(decodedImage: DecodedImage): ProcessedI
     previewCanvas,
   };
 }
+
+// Match the left photo's aspect without stretching either eye.
+export function makePairView(image: DecodedImage, width: number, height: number) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d')!;
+  const scale = Math.max(width/image.width,height/image.height);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(image.source, (width-image.width*scale)/2, (height-image.height*scale)/2,
+    image.width*scale, image.height*scale);
+  return { canvas, width, height, dataUrl: '' };
+}

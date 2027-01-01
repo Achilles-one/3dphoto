@@ -38,7 +38,7 @@ function updateAnalytics(event: Event) {
         </header>
 
         <p class="guide-copy">
-          {{ props.locale === 'en' ? '3D Photo Lab decodes, previews, animates, and exports images locally in your browser. Original photo pixels, MPO contents, and generated files are not uploaded by this tool.' : '3D Photo Lab 会在您的浏览器中本地解码、预览、制作和导出图片。原始像素、MPO 内容与生成文件都不会上传。' }}
+          {{ props.locale === 'en' ? 'Wiggy decodes, previews, animates, and exports images locally in your browser. Original photo pixels, MPO contents, and generated files are not uploaded by this tool.' : 'Wiggy 会在您的浏览器中本地解码、预览、制作和导出图片。原始像素、MPO 内容与生成文件都不会上传。' }}
         </p>
         <p class="guide-copy">
           {{ props.locale === 'en' ? 'Any future online sharing will require a separate, explicit upload and deletion policy.' : '未来如增加在线分享功能，将另行提供明确的上传与删除政策。' }}

@@ -47,6 +47,7 @@ function createAnalysisImage(source: HTMLCanvasElement, scale: number): ImageDat
 export function startAutoAlignment(
   stereoSplit: StereoSplitResult,
   alignmentLimit: number,
+  handheld = false,
 ): AutoAlignmentTask {
   const longestEdge = Math.max(
     stereoSplit.leftView.width,
@@ -64,6 +65,7 @@ export function startAutoAlignment(
     right,
     maxOffsetX: alignmentLimit * scale,
     maxOffsetY: alignmentLimit * scale,
+    handheld,
   }, scale);
 }
 

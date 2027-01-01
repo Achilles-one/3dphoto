@@ -24,6 +24,7 @@ export interface AutoAlignmentSuccess {
   alignmentX: number;
   alignmentY: number;
   confidence: number;
+  correction?: { a: number; b: number };
 }
 
 export interface AutoAlignmentFailure {
@@ -39,6 +40,7 @@ export interface AlignmentWorkerRequest {
   right: ImageData;
   maxOffsetX: number;
   maxOffsetY: number;
+  handheld?: boolean;
 }
 
 export type AlignmentWorkerResponse = AutoAlignmentResult;

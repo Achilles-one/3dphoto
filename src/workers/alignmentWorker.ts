@@ -1,7 +1,7 @@
 import createOpenCv from '@/vendor/opencv/5.0.0/opencv.mjs';
 import openCvWasmUrl from '@/vendor/opencv/5.0.0/opencv.wasm?url';
 
-import { estimateSubjectAlignment } from '@/core/alignmentEstimate';
+import { estimateHandheldAlignment, estimateSubjectAlignment } from '@/core/alignmentEstimate';
 import {
   ALIGNMENT_WORKER_RUNTIME_VERSION,
   type AlignmentMatch,
@@ -86,8 +86,9 @@ self.onmessage = async (event: MessageEvent<AlignmentWorkerRequest>) => {
     }
     const cv = await getOpenCv();
     const matches = extractMatches(cv, event.data);
+    const estimate = event.data.handheld ? estimateHandheldAlignment : estimateSubjectAlignment;
     response = matches.length
-      ? estimateSubjectAlignment(matches, event.data.left.width, event.data.left.height, event.data.maxOffsetX, event.data.maxOffsetY)
+      ? estimate(matches, event.data.left.width, event.data.left.height, event.data.maxOffsetX, event.data.maxOffsetY)
       : { ok: false, reason: 'insufficient-features' };
   } catch {
     response = { ok: false, reason: 'runtime-failure' };

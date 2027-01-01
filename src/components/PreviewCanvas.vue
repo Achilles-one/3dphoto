@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, shallowRef, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 
-import { WiggleRenderer } from '@/core/wiggleRenderer';
+import { WiggleRenderer, type Composition } from '@/core/wiggleRenderer';
 import type { AppPhase, Locale, UploadedFileInfo, WiggleSettings } from '@/types/app';
 import type { ProcessedImageInfo } from '@/types/image';
 import type { StereoSplitResult } from '@/types/stereo';
@@ -13,12 +13,20 @@ const props = defineProps<{
   stereoSplit: StereoSplitResult | null;
   settings: WiggleSettings;
   locale: Locale;
+  crop?: Composition;
 }>();
 
 const canvasElement = ref<HTMLCanvasElement | null>(null);
 const canvasShell = ref<HTMLDivElement | null>(null);
 const previewStage = ref<HTMLDivElement | null>(null);
-const renderer = ref<WiggleRenderer | null>(null);
+const emit = defineEmits<{ preparing: [busy: boolean]; failed: [] }>();
+const preparing = ref(false);
+const renderer = shallowRef<WiggleRenderer | null>(null);
+defineExpose({
+  seek: (index:number) => renderer.value?.seek(index),
+  currentView: () => renderer.value?.currentView(),
+  compositionPreview: () => renderer.value?.compositionPreview() });
+watch(() => props.crop, crop => renderer.value?.setComposition(crop));
 let resizeObserver: ResizeObserver | null = null;
 
 const hasPreview = computed(() => Boolean(props.selectedFile && props.stereoSplit));
@@ -28,7 +36,11 @@ function ensureRenderer() {
     return null;
   }
 
-  renderer.value ??= new WiggleRenderer(canvasElement.value);
+  renderer.value ??= new WiggleRenderer(canvasElement.value, status => {
+    preparing.value = status === 'preparing';
+    emit('preparing', preparing.value);
+    if (status === 'failed') emit('failed');
+  });
   return renderer.value;
 }
 
@@ -41,8 +53,8 @@ function resizeCanvas() {
     return;
   }
 
-  const width = Math.max(1, stage.clientWidth);
-  const height = Math.max(1, stage.clientHeight);
+  const { clientWidth: width, clientHeight: height } = stage;
+  if (!width || !height) return;
   shell.style.width = "100%";
   shell.style.height = "100%";
   activeRenderer.setSize(width, height);
@@ -63,10 +75,11 @@ async function renderPreview() {
     resizeObserver.observe(previewStage.value);
   }
   activeRenderer.render(props.stereoSplit, props.settings);
+  activeRenderer.setComposition(props.crop);
 }
 
 watch(
-  () => [props.stereoSplit, props.settings.swapEyes, props.settings.isPlaying, props.settings.intermediateFrames] as const,
+  () => [props.stereoSplit, props.settings.swapEyes, props.settings.isPlaying, props.settings.intermediateFrames, props.settings.smooth] as const,
   () => {
     if (props.stereoSplit) {
       void renderPreview();
@@ -79,7 +92,7 @@ watch(
 );
 
 watch(
-  () => [props.settings.speed] as const,
+  () => [props.settings.speed, props.settings.smoothCycleMs] as const,
   () => {
     if (props.stereoSplit) {
       void renderPreview();
@@ -104,13 +117,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="preview-panel preview-stage-panel preview-state" :aria-label="locale === 'en' ? 'Wiggle preview' : 'Wiggle 预览'">
+  <section class="preview-panel preview-stage-panel preview-state" :aria-label="locale === 'en' ? 'Motion preview' : '动效预览'">
     <div
       ref="previewStage"
       class="preview-stage"
       :class="{ 'has-wiggle-canvas': hasPreview }"
     >
-      <template v-if="phase === 'loading'">{{ locale === 'en' ? 'Preparing Wiggle preview…' : '正在准备 Wiggle 预览…' }}</template>
+      <template v-if="phase === 'loading'">{{ locale === 'en' ? 'Preparing Motion preview…' : '正在准备 动效预览…' }}</template>
       <template v-else-if="selectedFile && stereoSplit">
         <div
           ref="canvasShell"
@@ -120,13 +133,14 @@ onBeforeUnmount(() => {
             v-if="hasPreview"
             ref="canvasElement"
             class="wiggle-canvas"
-            :aria-label="locale === 'en' ? 'Wiggle preview' : 'Wiggle 预览'"
+            :aria-label="locale === 'en' ? 'Motion preview' : '动效预览'"
           />
         </div>
-
-
+        <p v-if="preparing" class="smooth-progress" role="status">
+          {{ locale === 'en' ? 'Generating smooth motion…' : '正在生成平滑动效…' }}
+        </p>
       </template>
-      <template v-else>{{ locale === 'en' ? 'Your preview will appear here after creating a Wiggle.' : '创建 Wiggle 后，预览会显示在这里。' }}</template>
+      <template v-else>{{ locale === 'en' ? 'Your motion preview will appear here.' : '动效预览会显示在这里。' }}</template>
     </div>
   </section>
 </template>

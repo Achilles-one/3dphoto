@@ -21,6 +21,7 @@ import {
 import {
   calculateMp4Bitrate,
   createMp4Timeline,
+  encodedPeriod, streamMp4,
   MP4_FRAME_RATE,
 } from '../src/core/mp4Policy.ts';
 import {
@@ -40,7 +41,7 @@ import {
   getExportSettings,
   getStereoViewDimensions,
 } from '../src/core/exportSource.ts';
-import { getGifExportRenderPlan } from '../src/core/exportFraming.ts';
+import { fitComposition, getGifExportRenderPlan, getMp4ExportRenderPlan, getSbsCropPlan } from '../src/core/exportFraming.ts';
 import { getSbsOutputDimensions } from '../src/core/sbsExport.ts';
 import {
   formatFileSize,
@@ -329,17 +330,24 @@ test('a standard FUJIFILM MPO can export its original-size SBS PNG', () => {
 
 test('GIF presets constrain the longest edge and never upscale the source', () => {
   assert.deepEqual(getExportDimensions({ width: 3000, height: 1000 }, 'medium'), {
-    width: 1024,
-    height: 341,
+    width: 1080,
+    height: 360,
   });
   assert.deepEqual(getExportDimensions({ width: 1000, height: 3000 }, 'medium'), {
-    width: 341,
-    height: 1024,
+    width: 360,
+    height: 1080,
   });
   assert.deepEqual(getExportDimensions({ width: 320, height: 200 }, 'large'), {
     width: 320,
     height: 200,
   });
+});
+
+test('native exports retain the effective one-eye pixels except for video chroma alignment', () => {
+  const view = {width:4031,height:3023};
+  assert.deepEqual(getExportDimensions(view,'original'),view);
+  assert.deepEqual(getMp4ExportDimensions(view,'original'),{width:4030,height:3022});
+  assert.deepEqual(getMp4ExportDimensions({width:4032,height:3024},'2160'),{width:2160,height:1620});
 });
 
 test('MP4 presets constrain the longest edge, keep even dimensions and never upscale', () => {
@@ -420,6 +428,31 @@ test('preview alignment is mapped proportionally onto the export source', () => 
   assert.equal(result.alignmentX, 102.4);
   assert.equal(result.alignmentY, -68.3);
   assert.equal(result.swapEyes, true);
+});
+
+test('composition stays inside the new overlap and only shrinks when required', () => {
+  const saved = { x: 120, y: 50, width: 400, height: 500 };
+  assert.deepEqual(fitComposition(saved, {x:20,y:0,width:800,height:600}, 0.8),
+    {x:100/800,y:50/600,width:400/800,height:500/600});
+  assert.deepEqual(fitComposition(saved, {x:200,y:100,width:600,height:400}, 0.8),
+    {x:0,y:0,width:320/600,height:1});
+});
+
+test('both eyes use the same off-center crop before GIF, video and SBS sizing', () => {
+  const pair = {leftView:{width:1000,height:800},rightView:{width:1000,height:800}} as never;
+  const settings = {alignmentX:40,alignmentY:-80,swapEyes:false,
+    exportCrop:{x:.25,y:.125,width:.375,height:.5,aspect:1}};
+  const plan = getSbsCropPlan(pair,settings as never);
+  assert.deepEqual(plan.dimensions,{width:360,height:360});
+  assert.equal(plan.first.x,-280);
+  assert.equal(plan.second.x,-240);
+  assert.equal(plan.first.y,-90);
+  assert.equal(plan.second.y,-170);
+  assert.deepEqual(getGifExportRenderPlan(pair,settings as never,'medium','crop-overlap'),plan);
+  assert.deepEqual(getMp4ExportRenderPlan(pair,settings as never,'1080','crop-overlap'),plan);
+  const swapped = getSbsCropPlan(pair,{...settings,swapEyes:true} as never);
+  assert.deepEqual(swapped.first,plan.second);
+  assert.deepEqual(swapped.second,plan.first);
 });
 
 test('crop-overlap framing crops both alignment axes before GIF sizing', () => {
@@ -509,4 +542,14 @@ test('SBS output preserves equal view dimensions and rejects mismatched views', 
 
   assert.deepEqual(getSbsOutputDimensions(matching), { width: 2400, height: 800 });
   assert.equal(getSbsOutputDimensions(mismatched), null);
+});
+
+test('high resolution video reuses only exact frame cycles', () => {
+  assert.equal(streamMp4(1440, 1080), false);
+  assert.equal(streamMp4(1080, 2880), true);
+  const period = (length: number, delay: number) =>
+    encodedPeriod(createMp4Timeline(Array.from({length}, () => ({delay}))));
+  assert.equal(period(24, 800 / 24), 24);
+  assert.equal(period(2, 200), 10);
+  assert.equal(period(4, 167), 50);
 });

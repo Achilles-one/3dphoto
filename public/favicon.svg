@@ -1,8 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
-  <title>3D Photo Enhancer</title>
-  <rect width="64" height="64" rx="14" fill="#243f3a"/>
-  <path d="M9 19h18c7.7 0 14 6.3 14 14s-6.3 14-14 14H9V19Z" fill="#e2f2ea"/>
-  <path d="M55 19H37c-7.7 0-14 6.3-14 14s6.3 14 14 14h18V19Z" fill="#9dcfc0" opacity=".95"/>
-  <circle cx="27" cy="33" r="5" fill="#243f3a"/>
-  <circle cx="37" cy="33" r="5" fill="#243f3a"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="80 127 396 265">
+  <title>Wiggy</title>
+  <g fill="#fffaf4">
+    <path d="M98 333C29 213 220 78 330 153C228 132 73 244 98 333Z"/>
+  </g>
+  <g fill="#58f4ed">
+    <path d="M209 359C148 287 246 159 342 150C418 142 473 178 471 237C468 323 348 410 245 381C358 378 460 281 437 211C427 176 381 155 331 162C264 169 174 297 232 358Z"/>
+    <path d="M306 172C353 183 374 245 348 302C334 333 303 350 279 357C220 317 238 204 306 172Z"/>
+  </g>
+  <path fill="#080d11" d="M323 194C347 232 337 293 324 326C304 305 305 239 323 194Z"/>
+  <g fill="#fffaf4">
+    <circle cx="285" cy="215" r="12"/>
+    <path d="M139 329C211 386 327 354 351 267C364 222 344 177 306 167L322 162C384 185 389 272 326 332C274 381 183 382 139 329Z"/>
+  </g>
 </svg>

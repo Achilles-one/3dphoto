@@ -35,7 +35,7 @@ export function getStereoViewDimensions(
     : { width: Math.max(1, Math.floor(sourceWidth / 2)), height: sourceHeight };
 }
 
-function getStereoSourceRects(
+export function getStereoSourceRects(
   sourceWidth: number,
   sourceHeight: number,
   layout: ResolvedStereoLayout,

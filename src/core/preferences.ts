@@ -37,13 +37,15 @@ export function getExportPreference(): ExportPreference {
     const preference = JSON.parse(window.localStorage.getItem(EXPORT_KEY) ?? '{}') as Partial<ExportPreference>;
     return {
       format:
-        preference.format === 'sbs' || preference.format === 'mp4'
+        preference.format === 'live' || preference.format === 'sbs' || preference.format === 'mp4'
           ? preference.format
           : 'gif',
       size:
         preference.size === 'small' ||
         preference.size === 'large' ||
         preference.size === '1080' ||
+        preference.size === '2160' || preference.size === '2880' ||
+        preference.size === 'original' ||
         preference.size === '1440'
           ? preference.size
           : 'medium',

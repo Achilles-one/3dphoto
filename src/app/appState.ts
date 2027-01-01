@@ -21,6 +21,8 @@ const defaultSettings = {
   swapEyes: false,
   speed: DEFAULT_FRAME_INTERVAL_MS,
   intermediateFrames: false,
+  smooth: false,
+  smoothCycleMs: 800,
   intensity: 0,
   alignmentX: 0,
   alignmentY: 0,
@@ -182,6 +184,8 @@ export function useAppState() {
     state.settings.overlayOpacity = defaultSettings.overlayOpacity;
     state.settings.speed = defaultSettings.speed;
     state.settings.intermediateFrames = defaultSettings.intermediateFrames;
+    state.settings.smooth = false;
+    state.settings.smoothCycleMs = 800;
     state.settings.intensity = 0;
     state.settings.swapEyes = defaultSettings.swapEyes;
     state.settings.exportSize = defaultSettings.exportSize;
@@ -297,10 +301,21 @@ export function useAppState() {
   }
 
   function setSpeed(speed: number) {
+    if (state.settings.smooth) {
+      state.settings.smoothCycleMs = Number.isFinite(speed)
+        ? Math.max(480, Math.min(8000, Math.round(speed / 10) * 10)) : 800;
+      return;
+    }
     state.settings.speed = getFrameInterval(speed);
   }
 
+  function setMotion(mode: 'classic' | 'blend' | 'smooth') {
+    state.settings.smooth = mode === 'smooth';
+    state.settings.intermediateFrames = mode === 'blend';
+  }
+
   function toggleIntermediateFrames() {
+    state.settings.smooth = false;
     state.settings.intermediateFrames = !state.settings.intermediateFrames;
   }
 
@@ -327,6 +342,8 @@ export function useAppState() {
   function resetAnimationSettings() {
     state.settings.speed = defaultSettings.speed;
     state.settings.intermediateFrames = defaultSettings.intermediateFrames;
+    state.settings.smooth = false;
+    state.settings.smoothCycleMs = 800;
     state.settings.intensity = 0;
     state.settings.swapEyes = defaultSettings.swapEyes;
     state.settings.exportSize = defaultSettings.exportSize;
@@ -382,6 +399,7 @@ export function useAppState() {
     setLayout,
     setStereoSplit,
     setSpeed,
+    setMotion,
     toggleIntermediateFrames,
     setAlignment,
     setOverlayOpacity,

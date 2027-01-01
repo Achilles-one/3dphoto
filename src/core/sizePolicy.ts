@@ -5,12 +5,16 @@ export const PREVIEW_MAX_EDGE = 1200;
 export const MIN_IMAGE_EDGE = 96;
 export const EXPORT_MAX_EDGES = {
   small: 720,
-  medium: 1024,
+  medium: 1080,
   large: 1440,
+  original: Infinity,
 } as const;
 export const MP4_EXPORT_MAX_EDGES = {
   '1080': 1080,
   '1440': 1440,
+  '2160': 2160,
+  '2880': 2880,
+  original: Infinity,
 } as const;
 
 export function isTooSmallForStereo(width: number, height: number): boolean {
@@ -50,8 +54,8 @@ export function createPreviewSizePlan(
 export function getExportDimensions(
   view: { width: number; height: number },
   exportSize: ExportSize,
+  maxEdge: number = EXPORT_MAX_EDGES[exportSize],
 ) {
-  const maxEdge = EXPORT_MAX_EDGES[exportSize];
   const sourceMaxEdge = Math.max(view.width, view.height);
   const scale = Math.min(1, maxEdge / sourceMaxEdge);
   const width = Math.max(1, Math.round(view.width * scale));

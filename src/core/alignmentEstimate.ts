@@ -87,3 +87,47 @@ export function estimateSubjectAlignment(
     confidence: Math.min(1, best.points.length / 45) * Math.min(1, best.score / Math.max(18, matches.length * 0.45)),
   };
 }
+
+// For handheld pairs, fit only vertical residuals. Horizontal displacement
+// includes real depth and must not be flattened by a global registration.
+export function estimateHandheldAlignment(
+  matches: AlignmentMatch[], width: number, height: number, maxX: number, maxY: number,
+): AutoAlignmentResult {
+  const fallback = () => estimateSubjectAlignment(matches, width, height, maxX, maxY);
+  if (matches.length < 24) return fallback();
+  let points = matches;
+  let a = 1, b = 0;
+  for (let pass = 0; pass < 4; pass++) {
+    const n = points.length;
+    if (n < Math.max(24, matches.length * .55)) return fallback();
+    const mx = points.reduce((s,p)=>s+p.rightX,0)/n;
+    const my = points.reduce((s,p)=>s+p.rightY,0)/n;
+    const mz = points.reduce((s,p)=>s+p.leftY,0)/n;
+    let xx=0, yy=0, xy=0, xz=0, yz=0;
+    for (const p of points) {
+      const x=p.rightX-mx, y=p.rightY-my, z=p.leftY-mz;
+      xx+=x*x; yy+=y*y; xy+=x*y; xz+=x*z; yz+=y*z;
+    }
+    const det=xx*yy-xy*xy;
+    if (det < (n*width*height*.006)**2) return fallback();
+    a=(xx*yz-xy*xz)/det;
+    b=(yy*xz-xy*yz)/det;
+    const error=(p:AlignmentMatch)=>p.leftY-mz-a*(p.rightY-my)-b*(p.rightX-mx);
+    const residuals=points.map(error);
+    const center=median(residuals);
+    const tolerance=Math.max(1.5,3*medianDeviation(residuals,center));
+    points=matches.filter(p=>Math.abs(error(p)-center)<=tolerance);
+  }
+  if (Math.abs(a-1)>.08 || Math.abs(b)>.10 || Math.hypot(a-1,b)<.003) return fallback();
+  const corrected=points.map(p=>{
+    const x=p.rightX-width/2,y=p.rightY-height/2;
+    return {...p,rightX:width/2+a*x-b*y,rightY:height/2+b*x+a*y};
+  });
+  const spread=(list:AlignmentMatch[])=>{
+    const d=list.map(p=>p.leftY-p.rightY);
+    return medianDeviation(d,median(d));
+  };
+  if (spread(corrected) > .85*spread(points)) return fallback();
+  const result=estimateSubjectAlignment(corrected,width,height,maxX,maxY);
+  return result.ok ? {...result,correction:{a,b}} : fallback();
+}

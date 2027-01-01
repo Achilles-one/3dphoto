@@ -1,11 +1,12 @@
 import type { ExportSize, Mp4ExportSize } from '@/types/app';
 import type { StereoSplitResult } from '@/types/stereo';
 
-import { getWiggleFrameCount } from './frameSequence.ts';
+import { SMOOTH_COUNT, SMOOTH_STEPS, getWiggleFrameCount } from './frameSequence.ts';
 import { createPreviewSizePlan, getExportDimensions } from './sizePolicy.ts';
 import {
   calculateMp4Bitrate,
   createMp4Timeline,
+  BAND_ROWS, streamMp4,
   estimateMp4FileBytes,
 } from './mp4Policy.ts';
 
@@ -206,11 +207,19 @@ function createDecodedPlan(
   };
 }
 
+// 13 unique images, two float RGBA splat buffers, bidirectional x/y fields
+// and the lower-resolution analysis workspace. Preview stays resident.
+function interpolationBytes(pixels: number) {
+  return (SMOOTH_STEPS + 1 + 8 + 4) * pixels * 4 + 24 * MEBIBYTE;
+}
+const previewBytes = (SMOOTH_STEPS + 2) * 640 * 640 * 4;
+
 export function createGifExportMemoryPlan(
   source: GifSourceMetrics,
   size: ExportSize,
   profile: MemoryBudgetProfile,
   outputDimensions?: { width: number; height: number },
+  smooth = false,
 ): GifExportMemoryPlan {
   const dimensions = outputDimensions ?? getExportDimensions(
     { width: source.viewWidth, height: source.viewHeight },
@@ -221,16 +230,16 @@ export function createGifExportMemoryPlan(
   const exportViewsBytes = outputPixels * RGBA_BYTES_PER_PIXEL * 2;
   const sourceDecodeBytes = source.decodePixels * RGBA_BYTES_PER_PIXEL;
   const frameBytes = outputPixels * RGBA_BYTES_PER_PIXEL;
-  const outputBytes = estimateGifOutputCopiesBytes(outputPixels);
+  const outputBytes = estimateGifOutputCopiesBytes(outputPixels, smooth);
   const workerBytes =
-    frameBytes * getWiggleFrameCount() +
+    frameBytes * (smooth ? SMOOTH_STEPS + 1 : getWiggleFrameCount()) +
     outputPixels +
     16 * MEBIBYTE +
     outputBytes;
   const mainThreadBytes =
     residentBytes +
     exportViewsBytes +
-    frameBytes * (getWiggleFrameCount() + 1);
+    (smooth ? interpolationBytes(outputPixels) : frameBytes * (getWiggleFrameCount() + 1));
   const decodePeakBytes =
     residentBytes +
     sourceDecodeBytes +
@@ -240,7 +249,7 @@ export function createGifExportMemoryPlan(
     decodePeakBytes,
     mainThreadBytes,
     workerPeakBytes,
-  );
+  ) + (smooth ? previewBytes : 0);
 
   return {
     size,
@@ -259,11 +268,13 @@ export function createGifExportMemoryPlans(
   source: GifSourceMetrics,
   profile: MemoryBudgetProfile,
   outputDimensions?: Partial<Record<ExportSize, { width: number; height: number }>>,
+  smooth = false,
 ): GifExportMemoryPlans {
   return {
-    small: createGifExportMemoryPlan(source, 'small', profile, outputDimensions?.small),
-    medium: createGifExportMemoryPlan(source, 'medium', profile, outputDimensions?.medium),
-    large: createGifExportMemoryPlan(source, 'large', profile, outputDimensions?.large),
+    small: createGifExportMemoryPlan(source, 'small', profile, outputDimensions?.small, smooth),
+    medium: createGifExportMemoryPlan(source, 'medium', profile, outputDimensions?.medium, smooth),
+    original: createGifExportMemoryPlan(source, 'original', profile, outputDimensions?.original, smooth),
+    large: createGifExportMemoryPlan(source, 'large', profile, outputDimensions?.large, smooth),
   };
 }
 
@@ -271,7 +282,7 @@ export function getRecommendedGifSize(
   plans: GifExportMemoryPlans,
   requestedSize: ExportSize,
 ): ExportSize | null {
-  const orderedSizes: ExportSize[] = ['small', 'medium', 'large'];
+  const orderedSizes: ExportSize[] = ['small', 'medium', 'large', 'original'];
   const requestedIndex = orderedSizes.indexOf(requestedSize);
 
   for (let index = requestedIndex; index >= 0; index -= 1) {
@@ -299,7 +310,7 @@ export function createMp4ExportMemoryPlans(
     const dimensions = outputDimensions[size];
     const outputPixels = dimensions.width * dimensions.height;
     const frameBytes = outputPixels * RGBA_BYTES_PER_PIXEL;
-    const bitrate = calculateMp4Bitrate(dimensions.width, dimensions.height, size);
+    const bitrate = calculateMp4Bitrate(dimensions.width, dimensions.height, size, 1000 / frameDelay);
     const timeline = createMp4Timeline(
       Array.from({ length: frameCount }, () => ({ delay: frameDelay })),
     );
@@ -307,8 +318,10 @@ export function createMp4ExportMemoryPlans(
     const residentBytes = source.residentPixels * RGBA_BYTES_PER_PIXEL;
     const decodeBytes = source.decodePixels * RGBA_BYTES_PER_PIXEL;
     const exportViewsBytes = frameBytes * 2;
-    const uniqueFramesBytes = frameBytes * frameCount;
-    const mainThreadPeakBytes = residentBytes + decodeBytes + exportViewsBytes + uniqueFramesBytes;
+    const smooth = frameCount === SMOOTH_COUNT;
+    const uniqueFramesBytes = frameBytes * (smooth ? SMOOTH_STEPS + 1 : frameCount);
+    // Original decoders close before animation frames are allocated.
+    const mainThreadPeakBytes = residentBytes + exportViewsBytes + Math.max(decodeBytes, uniqueFramesBytes + frameBytes);
     const workerPeakBytes =
       residentBytes +
       exportViewsBytes +
@@ -316,7 +329,19 @@ export function createMp4ExportMemoryPlans(
       frameBytes * 2 +
       32 * MEBIBYTE +
       outputBytes * 2;
-    const estimatedPeakBytes = Math.max(mainThreadPeakBytes, workerPeakBytes);
+    const bufferedPeak = Math.max(mainThreadPeakBytes, workerPeakBytes,
+      smooth ? residentBytes + exportViewsBytes + interpolationBytes(outputPixels) : 0,
+    ) + (smooth ? previewBytes : 0);
+    // At high resolution only two eye buffers cross the worker boundary.
+    // Budget a band of vectors and accumulators plus encoder and mux buffers.
+    const pad = Math.ceil(2 * Math.max(dimensions.width,dimensions.height) / 640) + 6;
+    const band = dimensions.width * Math.min(dimensions.height, BAND_ROWS + 2*pad) * 52;
+    const streamedPeak = residentBytes + (smooth ? previewBytes : 0) + Math.max(
+      decodeBytes + exportViewsBytes,
+      frameBytes * 5,
+      frameBytes * 7 + (smooth ? band + 32*MEBIBYTE : 0) + 32*MEBIBYTE + outputBytes * 3,
+    );
+    const estimatedPeakBytes = streamMp4(dimensions.width, dimensions.height) ? streamedPeak : bufferedPeak;
 
     return {
       size,
@@ -335,12 +360,16 @@ export function createMp4ExportMemoryPlans(
   return {
     '1080': createPlan('1080'),
     '1440': createPlan('1440'),
+    '2160': createPlan('2160'),
+    '2880': createPlan('2880'),
+    original: createPlan('original'),
   };
 }
 
 export function estimateGifEncodingMemoryBytes(
   stereoSplit: StereoSplitResult,
   size: ExportSize,
+  smooth = false,
 ): number {
   const dimensions = getExportDimensions(stereoSplit.leftView, size);
   const outputPixels = dimensions.width * dimensions.height;
@@ -351,26 +380,27 @@ export function estimateGifEncodingMemoryBytes(
   const frameBytes = outputPixels * RGBA_BYTES_PER_PIXEL;
   const preparePeakBytes =
     sourcePixels * RGBA_BYTES_PER_PIXEL +
-    frameBytes * (getWiggleFrameCount() + 1);
+    (smooth ? interpolationBytes(outputPixels) : frameBytes * (getWiggleFrameCount() + 1));
   const workerPeakBytes =
     sourcePixels * RGBA_BYTES_PER_PIXEL +
-    frameBytes * getWiggleFrameCount() +
+    frameBytes * (smooth ? SMOOTH_STEPS + 1 : getWiggleFrameCount()) +
     outputPixels +
     16 * MEBIBYTE +
-    estimateGifOutputCopiesBytes(outputPixels);
+    estimateGifOutputCopiesBytes(outputPixels, smooth);
 
   return Math.max(preparePeakBytes, workerPeakBytes);
 }
 
-function estimateGifOutputCopiesBytes(outputPixels: number): number {
+function estimateGifOutputCopiesBytes(outputPixels: number, smooth: boolean): number {
   const encodedUpperBound =
-    outputPixels * getWiggleFrameCount() * 2 + 4 * 1024;
+    outputPixels * (smooth ? SMOOTH_COUNT : getWiggleFrameCount()) * 2 + 4 * 1024;
   return Math.ceil(encodedUpperBound * 3.125);
 }
 
 export function createSbsExportMemoryPlan(
   stereoSplit: StereoSplitResult,
   profile: MemoryBudgetProfile,
+  cropped?: {width: number; height: number},
 ): SbsExportMemoryPlan {
   const { leftView, rightView } = stereoSplit;
   if (
@@ -389,11 +419,11 @@ export function createSbsExportMemoryPlan(
     };
   }
 
-  const dimensions = {
+  const dimensions = cropped ?? {
     width: leftView.width + rightView.width,
     height: leftView.height,
   };
-  const estimatedPeakBytes = estimateSbsEncodingMemoryBytes(stereoSplit);
+  const estimatedPeakBytes = estimateSbsEncodingMemoryBytes(stereoSplit, dimensions);
   const outputPixels = dimensions.width * dimensions.height;
   const sourcePixels =
     leftView.width * leftView.height +
@@ -417,11 +447,12 @@ export function createSbsExportMemoryPlan(
 
 export function estimateSbsEncodingMemoryBytes(
   stereoSplit: StereoSplitResult,
+  output?: {width: number; height: number},
 ): number {
   const sourcePixels =
     stereoSplit.leftView.width * stereoSplit.leftView.height +
     stereoSplit.rightView.width * stereoSplit.rightView.height;
-  const outputPixels =
+  const outputPixels = output ? output.width * output.height :
     (stereoSplit.leftView.width + stereoSplit.rightView.width) *
     stereoSplit.leftView.height;
 

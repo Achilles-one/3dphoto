@@ -45,6 +45,9 @@ export type GifWorkerResponse =
   | GifWorkerFailure;
 
 export interface Mp4WorkerRequest {
+  stream?: { smooth: boolean; blend: boolean; cycleMs: number; maxBytes: number };
+  live?: boolean;
+  cover?: Blob;
   type: 'encode';
   frames: AnimationFramePayload[];
   bitrate: number;

@@ -6,6 +6,7 @@ import type {
 } from '@/types/app';
 import type { StereoSplitResult, StereoView } from '@/types/stereo';
 
+import { getRuntimeMemoryBudget } from './memoryBudget.ts';
 import { getExportDimensions, getMp4ExportDimensions } from './sizePolicy.ts';
 import { getFrameGeometry, getOrderedViews, type DrawRect } from './renderGeometry.ts';
 
@@ -51,6 +52,26 @@ function scaleRect(rect: DrawRect, frame: SourceFrame, scaleX: number, scaleY: n
   };
 }
 
+export function compositionBounds(pair: StereoSplitResult, settings: WiggleSettings) {
+  const [{width,height}] = getOrderedViews(pair, settings);
+  const {first,second} = getFrameGeometry(pair,settings,width,height);
+  return getOverlapFrame(first,second,width,height);
+}
+
+// Preserve the selected subject in left-eye coordinates when alignment changes.
+// Only shrink if the previous rectangle no longer fits inside the overlap.
+export function fitComposition(saved: SourceFrame, bounds: SourceFrame, aspect: number) {
+  const width = Math.min(saved.width, bounds.width, bounds.height * aspect);
+  const height = width / aspect;
+  const x = saved.x + (saved.width-width)/2 - bounds.x;
+  const y = saved.y + (saved.height-height)/2 - bounds.y;
+  return {
+    x: Math.max(0, Math.min(x, bounds.width-width)) / bounds.width,
+    y: Math.max(0, Math.min(y, bounds.height-height)) / bounds.height,
+    width: width / bounds.width, height: height / bounds.height,
+  };
+}
+
 /**
  * Produces one stable rendering plan for every A/B/M frame. The overlap frame
  * is rounded inward so neither eye can expose a one-pixel matte sliver.
@@ -70,9 +91,20 @@ function getAnimatedExportRenderPlan(
     baseWidth,
     baseHeight,
   );
-  const frame = framing === 'crop-overlap'
+  const crop = settings.exportCrop;
+  let frame = crop || framing === 'crop-overlap'
     ? getOverlapFrame(baseGeometry.first, baseGeometry.second, baseWidth, baseHeight)
     : { x: 0, y: 0, width: baseWidth, height: baseHeight };
+  if (crop) {
+    // Work in source pixels before applying GIF edge limits or video even sizing.
+    const width = Math.min(crop.width * frame.width, crop.height * frame.height * crop.aspect);
+    const height = width / crop.aspect;
+    frame = {
+      x: frame.x + (crop.x + crop.width/2)*frame.width - width/2,
+      y: frame.y + (crop.y + crop.height/2)*frame.height - height/2,
+      width, height,
+    };
+  }
   const dimensions = getDimensions(frame);
   const scaleX = dimensions.width / frame.width;
   const scaleY = dimensions.height / frame.height;
@@ -82,6 +114,13 @@ function getAnimatedExportRenderPlan(
     first: scaleRect(baseGeometry.first, frame, scaleX, scaleY),
     second: scaleRect(baseGeometry.second, frame, scaleX, scaleY),
   };
+}
+
+export function getSbsCropPlan(pair: StereoSplitResult, settings: WiggleSettings) {
+  return getAnimatedExportRenderPlan(pair, settings, 'crop-overlap', frame => ({
+    width: Math.max(1, Math.round(frame.width)),
+    height: Math.max(1, Math.round(frame.height)),
+  }));
 }
 
 export function getGifExportRenderPlan(
@@ -94,7 +133,11 @@ export function getGifExportRenderPlan(
     stereoSplit,
     settings,
     framing,
-    (frame) => getExportDimensions(frame, exportSize),
+    (frame) => {
+      const compact = settings.smooth && exportSize === 'small' &&
+        getRuntimeMemoryBudget().kind === 'conservative';
+      return getExportDimensions(frame, exportSize, compact ? 480 : undefined);
+    },
   );
 }
 
